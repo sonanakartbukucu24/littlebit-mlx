@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "littlebit-mlx"
+version = "0.2.0"
+description = "Run SamsungLabs LittleBit sub-1-bit LLM checkpoints on Apple Silicon with MLX"
+readme = "README.md"
+requires-python = ">=3.10"
+# Derived from SamsungLabs/LittleBit, which is CC BY-NC 4.0 (non-commercial).
+license = { text = "CC-BY-NC-4.0" }
+dependencies = [
+    "mlx>=0.29",
+    "mlx-lm>=0.28",
+    "tqdm",
+]
+
+[project.optional-dependencies]
+# WikiText-2 without `datasets` reads the parquet file directly.
+eval = ["pandas", "pyarrow"]
+test = ["numpy"]
+
+[project.scripts]
+littlebit-generate = "littlebit_mlx.generate:main"
+littlebit-ppl = "littlebit_mlx.ppl:main"
+littlebit-lm = "littlebit_mlx.lm:main"
+
+[project.urls]
+"Original LittleBit" = "https://github.com/SamsungLabs/LittleBit"
+
+[tool.setuptools]
+packages = ["littlebit_mlx"]

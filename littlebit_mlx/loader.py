@@ -96,10 +96,16 @@ def load_model(
     verbose: bool = True,
     head_bits: int | None = None,
     head_group_size: int = 64,
+    model_config: dict | None = None,
 ):
-    """Load a LittleBit checkpoint into MLX. Returns (model, config)."""
+    """Load a LittleBit checkpoint into MLX. Returns (model, config).
+
+    model_config overrides entries of config.json, as in mlx_lm.load_model.
+    """
     model_path = _download(path_or_repo) if not Path(path_or_repo).is_dir() else Path(path_or_repo)
     config = load_config(model_path)
+    if model_config:
+        config.update(model_config)
     quant_info = _read_quant_info(model_path, config)
 
     files = sorted(glob.glob(str(model_path / "model*.safetensors")))
@@ -195,6 +201,28 @@ def load_model(
             print(f"[littlebit-mlx] littlebit_config: {quant_info}")
     config["littlebit"] = quant_info
     return model, config
+
+
+def is_littlebit_checkpoint(model_path) -> bool:
+    """True if a local checkpoint directory holds LittleBit layers.
+
+    Reads only the safetensors headers, not the tensors.
+    """
+    model_path = Path(model_path)
+    if not model_path.is_dir():
+        return False
+    if (model_path / "littlebit_config.json").exists():
+        return True
+    for f in sorted(model_path.glob("model*.safetensors")):
+        try:
+            with open(f, "rb") as fh:
+                n = int.from_bytes(fh.read(8), "little")
+                header = json.loads(fh.read(n))
+        except (OSError, ValueError):
+            continue
+        if any(_LB_PARAM.match(k) and k.endswith(("V_packed", ".v2")) for k in header):
+            return True
+    return False
 
 
 def load(path_or_repo: str, tokenizer: str | None = None, **kwargs):

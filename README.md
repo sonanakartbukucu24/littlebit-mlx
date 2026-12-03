@@ -22,10 +22,11 @@ Orijinal depoda özel bir `.cu` çekirdeği yok. CUDA'ya bağlı kısım, PyTorc
 ## Kurulum
 
 ```bash
-pip install mlx mlx-lm
+pip install .            # bu klasörden; mlx, mlx-lm ve tqdm'i de kurar
+pip install ".[eval]"    # perplexity için datasets olmadan WikiText-2 okumak isterseniz (pandas, pyarrow)
 ```
 
-`littlebit_mlx/` klasörünü projene kopyala ya da bu klasörden çalıştır.
+Kurulumla üç komut gelir: `littlebit-generate`, `littlebit-ppl` ve `littlebit-lm`. Her biri `python -m littlebit_mlx.<ad>` ile de çalışır.
 
 ## Kullanım
 
@@ -50,10 +51,35 @@ model, tokenizer, config = load("./outputs/Llama-2-7b-LittleBit", mode="packed")
 print(generate(model, tokenizer, prompt="Hello", max_tokens=50))
 ```
 
+### mlx-lm araçlarıyla kullanım
+
+`patch_mlx_lm()` çağrıldıktan sonra `mlx_lm.load(...)` LittleBit checkpoint'lerini tanır. Böylece `mlx_lm.generate`, `stream_generate` ve mlx-lm'in sohbet/sunucu araçları değişiklik olmadan çalışır. Normal (LittleBit olmayan) modeller eskisi gibi yüklenir. Yama yalnızca o Python sürecinde geçerlidir, diske bir şey yazmaz.
+
+```python
+import littlebit_mlx
+littlebit_mlx.patch_mlx_lm(mode="packed", head_bits=None)
+
+from mlx_lm import load, generate
+model, tokenizer = load("LittleBitLLM/littlebit-qwen3-8b-0.55bpw")
+```
+
+Komut satırında `littlebit-lm` yamayı uygulayıp mlx-lm komutunu çalıştırır. Komut adından sonraki her şey mlx-lm'e aynen gider:
+
+```bash
+littlebit-lm generate --model ./outputs/Llama-2-7b-LittleBit --prompt "Hello"
+littlebit-lm chat     --model ./outputs/Llama-2-7b-LittleBit
+littlebit-lm server   --model ./outputs/Llama-2-7b-LittleBit --port 8080   # OpenAI uyumlu API
+```
+
+LittleBit ayarları ortam değişkenleriyle verilir: `LITTLEBIT_MLX_MODE=packed|folded`, `LITTLEBIT_MLX_HEAD_BITS=4|6|8`, `LITTLEBIT_MLX_DTYPE=bfloat16|float16|float32`.
+
+> Anaconda'da `mpich` paketi kuruluysa `mlx_lm.server` (bu yama olmadan da) açılışta `mx.distributed.init()` içinde çöker, çünkü MLX Open MPI bekler. Çözüm: `conda remove mpich` ya da MPICH'siz bir sanal ortam.
+
 ### Modlar
 
 - `packed` (varsayılan): Ağırlıklar 1 bit olarak kalır. Token üretimi (≤8 satır) SIMD-group çekirdeğiyle yapılır. Prefill'de döşemeli çekirdek bitleri threadgroup belleğinde döşeme döşeme açar ve Apple GPU'nun 8×8 matris birimiyle çarpar. `v2`, `v1·u2` ve `u1` ölçekleri ile ana/residual dal toplamı çekirdeğin içinde yapılır. Ağırlıkların yoğun kopyası hiçbir zaman oluşmaz.
 - `folded`: Ölçekler yükleme anında yoğun `W_in`/`W_out` matrislerine katlanır, tıpkı PyTorch'taki `fold_for_inference()` gibi. Prefill biraz daha hızlıdır ama bellek 16 kat daha fazladır.
+  - **fp16'da** her dal için `W_in` ve `W_out` 2'nin kuvvetiyle dengelenir (sonuç birebir aynı kalır), böylece ikisi de fp16 aralığının ortasına gelir. Dengelemeden sonra hâlâ sığmayan katman, uyarıyla `packed` yola geçer: orijinal kod da fp16'da katlamaz. `packed` yol toplamaları float32'de yaptığı için taşmaz.
 
 ## Ölçümler (Apple M4, 4096×4096 katman, bf16, 32 katman zincirli)
 
@@ -80,6 +106,12 @@ python tests/make_tiny_models.py WORK
 python tests/test_mlx.py WORK
 python tests/bench.py
 ```
+
+`tests/test_features.py` yalnızca MLX ister (`python -m pytest tests/test_features.py`):
+
+- fp16 `folded` dengelemesi ve `packed`'e geri dönüş,
+- `mlx_lm.load` yaması: LittleBit ve normal checkpoint'lerin yüklenmesi,
+- **hız gerilemesi:** aynı makinedeki MLX matmul'una oranla ölçülür, sabit süre kullanılmaz. Decode `packed` / yoğun bf16 < 0.6 olmalı (M4'te 0.28); prefill `packed` / `folded` < 1.6 olmalı (M4'te 1.21). Ağırlıkları token başına yeniden okuyan ya da tek threadgroup'ta çalışan bir çekirdek bu testlerde 8 kattan fazla yavaş çıkar.
 
 ## Gerçek checkpoint'lerle sonuçlar (Apple M4, 16 GB, GPU/Metal)
 

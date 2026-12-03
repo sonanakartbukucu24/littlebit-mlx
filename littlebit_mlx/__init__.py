@@ -2,7 +2,11 @@
 
 from .kernels import binary_matmul
 from .layers import ConcatLinear, LittleBitLinear
-from .loader import load, load_model
+from .loader import is_littlebit_checkpoint, load, load_model
+from .patch import patch_mlx_lm, unpatch_mlx_lm
 from .packing import pack_signs, unpack_signs
 
-__all__ = ["LittleBitLinear", "ConcatLinear", "binary_matmul", "load", "load_model", "pack_signs", "unpack_signs"]
+__all__ = [
+    "LittleBitLinear", "ConcatLinear", "binary_matmul", "load", "load_model", "is_littlebit_checkpoint",
+    "patch_mlx_lm", "unpatch_mlx_lm", "pack_signs", "unpack_signs",
+]
