@@ -25,6 +25,8 @@ import littlebit_mlx  # noqa: E402
 import littlebit_mlx.layers as layers_mod  # noqa: E402
 from littlebit_mlx import LittleBitLinear, is_littlebit_checkpoint, pack_signs  # noqa: E402
 
+METAL = mx.metal.is_available()  # speed tests and the packed fallback need the GPU kernels
+
 
 def _random_layer_tensors(a, b, s, scale_in=1.0, scale_out=1.0, residual=True, seed=0):
     mx.random.seed(seed)
@@ -58,6 +60,8 @@ def test_fp16_folded_balancing():
 
 
 def test_fp16_folded_fallback_to_packed():
+    if not METAL:
+        return
     t = _random_layer_tensors(512, 384, 64)
     ref_layer = LittleBitLinear.from_checkpoint(t, residual=True, mode="folded", dtype=mx.float32)
     saved = layers_mod.FP16_SAFE_MAX
@@ -119,7 +123,7 @@ def test_mlx_lm_patch():
     with tempfile.TemporaryDirectory() as tmp:
         lb_dir, dense_dir = _write_tiny_checkpoints(Path(tmp))
         assert is_littlebit_checkpoint(lb_dir) and not is_littlebit_checkpoint(dense_dir)
-        littlebit_mlx.patch_mlx_lm(verbose=False)
+        littlebit_mlx.patch_mlx_lm(verbose=False, mode="packed" if METAL else "folded")
         try:
             lb_model, _ = mlx_lm.utils.load_model(lb_dir)
             dense_model, _ = mlx_lm.utils.load_model(dense_dir)  # plain models load as before
@@ -163,10 +167,14 @@ def _speed_layers():
 
 
 def test_speed_decode():
-    """Packed decode reads ~1/29 of the bytes of a dense bf16 layer: it must beat it clearly.
+    """Skipped without a Metal GPU.
+
+    Packed decode reads ~1/29 of the bytes of a dense bf16 layer: it must beat it clearly.
 
     Measured on M4: 0.25x. A regression like a single-threadgroup kernel gives > 1x.
     """
+    if not METAL:
+        return
     packed, _, W = _speed_layers()
     x = mx.random.normal((1, 4096)).astype(mx.bfloat16)
     ratio = _time_per_call(packed, x) / _time_per_call(lambda v: v @ W.T, x)
@@ -175,10 +183,14 @@ def test_speed_decode():
 
 
 def test_speed_prefill():
-    """Packed prefill (tiled kernel) against folded (MLX matmul on dense factors).
+    """Skipped without a Metal GPU.
+
+    Packed prefill (tiled kernel) against folded (MLX matmul on dense factors).
 
     Measured on M4: 1.13x. Re-reading weights per token gives > 5x.
     """
+    if not METAL:
+        return
     packed, folded, _ = _speed_layers()
     x = mx.random.normal((512, 4096)).astype(mx.bfloat16)
     ratio = _time_per_call(packed, x, depth=8, reps=5) / _time_per_call(folded, x, depth=8, reps=5)

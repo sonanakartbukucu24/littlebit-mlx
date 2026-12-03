@@ -19,12 +19,13 @@ dependencies = [
 [project.optional-dependencies]
 # WikiText-2 without `datasets` reads the parquet file directly.
 eval = ["pandas", "pyarrow"]
-test = ["numpy"]
+test = ["numpy", "pytest"]
 
 [project.scripts]
 littlebit-generate = "littlebit_mlx.generate:main"
 littlebit-ppl = "littlebit_mlx.ppl:main"
 littlebit-lm = "littlebit_mlx.lm:main"
+littlebit-train = "littlebit_mlx.train:main"
 
 [project.urls]
 "Original LittleBit" = "https://github.com/SamsungLabs/LittleBit"
