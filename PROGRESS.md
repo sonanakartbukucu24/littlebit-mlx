@@ -31,14 +31,15 @@ y = u1 · ( ( (x·v2) @ Vᵀ) · (v1·u2) ) @ Uᵀ  (+ residual çifti)
 | Dosya | İçerik |
 |---|---|
 | `mlx_littlebit/binary.py` | `pack_binary` / `unpack_binary` (int32, 32 değer/kelime, LSB‑first; referans packer ile birebir) |
-| `mlx_littlebit/layer.py` | `LittleBitLinear` (folded iki matmul), `fold_factors` / `fold_littlebit` (residual dahil), `LittleBitPackedLinear` + `binary_matmul` Metal kernel (`littlebit_binmm`) |
-| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; `fold=True` dense / `fold=False` packed mod; `U_packed` + `*_shape` + ölçeklerden katman kurma; legacy float faktörleri destekleme; `load_littlebit_model()` |
-| `mlx_littlebit/patch.py` | `mlx.nn.LittleBitLinear`, `mlx_lm.utils.load_model` yaması, `mlx_littlebit.load()` |
-| `mlx_littlebit/convert.py` | LittleBit → dense MLX safetensors (stok mlx‑lm uyumu), CLI |
-| `tests/run_tests.py` | NumPy referanslı bit/fold testleri, packed Metal testi, sentetik LittleBit Llama checkpoint ile uçtan uca yükleme (folded + packed), dense dönüşüm testi |
-| `scripts/run_real_model.py` | Gerçek checkpoint yükle + stream üretim + bellek/hız ölçümü |
-| `scripts/probe_real_model.py` | PPL + chat/raw prompt testi |
-| `README.md`, `pyproject.toml`, `.gitignore` | Dokümantasyon, paket, büyük dosyaların hariç tutulması |
+| `mlx_littlebit/layer.py` | `LittleBitLinear`, `fold_factors` / `fold_littlebit` (`safe_fp16` dahil), `LittleBitPackedLinear` + füzyonlu/tiled Metal kernelleri (`littlebit_fused`, `littlebit_fused_res`, `littlebit_binmm_tiled`), `FusedLittleBitPackedLinear`, opsiyonel prefill unpack cache |
+| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; `fold=True` dense / `fold=False` packed mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_littlebit_model()` |
+| `mlx_littlebit/patch.py` | `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear`, `mlx_lm.utils.load_model` yaması, `MLX_LITTLEBIT_AUTO_PATCH=1` & `.pth` yardımcısı |
+| `mlx_littlebit/convert.py` | LittleBit → dense MLX safetensors (`--tie-embeddings` ve bellek optimizasyonlu), CLI |
+| `mlx_littlebit/benchmark.py` | Folded vs packed benchmark CLI (load, RAM, prefill/decode tok/s) |
+| `mlx_littlebit/perplexity.py` | Kayan pencereli perplexity değerlendirme CLI |
+| `tests/run_tests.py`, `tests/test_mlx_littlebit.py` | NumPy referanslı testler + `pytest` paketi (sentetik fixture + gerçek model `skipif`) |
+| `scripts/run_real_model.py`, `scripts/probe_real_model.py` | Gerçek checkpoint çalıştırma, bellek/hız ölçümü ve PPL/prompt testi |
+| `README.md`, `pyproject.toml`, `LICENSE`, `.github/workflows/ci.yml` | Dokümantasyon, `0.2.0` paketleme/CLI girişleri, MIT + CC BY-NC 4.0 atıfı, GitHub Actions CI |
 
 Mod seçimi:
 - Varsayılan: `fold=True` (dense bf16 `W_in`/`W_out`).
@@ -96,48 +97,33 @@ model, tok = load("models/qwen3-8b-littlebit")
 print(generate(model, tok, prompt="The capital of France is", max_tokens=32))
 ```
 
-## Bilinen eksikler / sınırlar
+## Kalan notlar / sınırlar
 
-1. **Kernel prefill maliyeti:** her `(batch, output_row)` için ayrı simdgroup;
-   prompt prefill'de paketli ağırlıklar batch'teki her token için yeniden
-   okunuyor. Decode iyi, uzun prompt'larda daha yavaş.
-2. **Füzyon yok:** katman başına stage1 + stage2 ayrı kernel çağrıları
-   (residual varsa 4). Tek füzyonlu kernel daha hızlı olur.
-3. **Core MLX modu değil:** `libmlx`'e C++ quantization modu eklenmedi; Python
-   katmanı + `mx.fast.metal_kernel`. `mlx.nn`'e isim yaması var.
-4. **Mimari eşleşmesi:** mlx‑lm modül yolları HF checkpoint ile aynı olmalı
-   (Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3 test edildi). Phi gibi fused‑qkv
-   modelleri özel işlem gerektirir; henüz yok.
-5. **fp16:** fold sayısal güvenliği bf16 için; fp16 checkpoint'lerde referans
-   fold'u kapatıyor. Gerekirse otomatik bf16/upcast yapılmalı.
-6. **Test kapsamı:** `pytest` bağımlılığı yok; testler düz script. CI yok.
-7. **Gerçek model kapsamı:** HF'de bilinen tek gerçek LittleBit safetensors
+1. **Core MLX modu değil:** `libmlx`'e C++ quantization modu eklenmedi; Python
+   katmanı + `mx.fast.metal_kernel` kullanılıyor.
+2. **Gerçek model kapsamı:** HF'de bilinen tek gerçek LittleBit safetensors
    checkpoint'i bu 8B; `littlebit-qwen3-4b-*` repoları normal MLX‑4bit/GGUF,
    LittleBit formatı değil.
-8. **Paketleme:** PyPI/pip sürümü, lisans/atıf düzeni ve sürüm numarası
-   netleştirilmedi. LittleBit upstream CC BY‑NC 4.0.
-9. **Chat/tokenizer:** chat template doğru render ediliyor; bozuk chat çıktısı
-   model kalitesinden. README'de örnek/uyarı genişletilebilir.
-10. **Bellek seçimi otomatik değil:** `fold` varsayılan True; paketli mod opt‑in.
+3. **Bellek seçimi otomatik değil:** `fold` varsayılan `True`; paketli mod
+   (`MLX_LITTLEBIT_PACKED=1` / `fold=False`) opt‑in.
+4. **Doğrulama durumu:** Eklenen tüm modüller `py_compile` ile sözdizimi
+   doğrulamasından geçti; çalışma zamanı `pytest`, benchmark ve perplexity
+   komutları `mlx` kurulu yerel ortamda çalıştırılmayı bekliyor.
 
-## Yapılacaklar (öncelik sırası)
+## Yapılanlar (eklenen geliştirmeler)
 
-1. **Füzyonlu Metal kernel:** stage1+stage2 tek kernel, threadgroup memory'de
-   `h`/`h_R`; batch üzerinde tile → prefill hızı.
-2. **Benchmark CLI:** tok/s, prefill/decode ayrımı, bellek, iki mod karşılaştırması;
-   `MLX_LITTLEBIT_PACKED` ile otomatik rapor.
-3. **PPL/benchmark komutu:** paket içinden `python -m mlx_littlebit.perplexity`
-   (mlx‑lm perplexity'e benzer), model kalitesini hızlı ölçmek için.
-4. **Fused‑qkv / Phi desteği** ve daha fazla mimari için adlandırma eşlemesi.
-5. **fp16 güvenli yolu** (referanstaki power‑of‑two ölçekleme) veya otomatik bf16.
-6. **Otomatik patch kolaylığı** (env/sitecustomize) ve `nn.LittleBitLinear`
-   dokümantasyonu.
-7. **pytest + CI**, küçük sentetik checkpoint fixture'ı; gerçek model testi
-   `SKIP` (ağırlık yoksa).
-8. **Paketleme/sürümleme**, `__version__` senkronu, lisans/atıf notları.
-9. **Dense dönüşümde lm_head/embed bellek optimizasyonu** ve `--tie-embeddings`
-   seçeneği (8B'de 2.48 GB kazanç potansiyeli).
-10. **Packed prefill için unpack cache** (isteğe bağlı, bellek/hız dengesi).
+Tüm öncelikli yapılacaklar uygulandı:
+
+1. **Füzyonlu Metal kernel (`mlx_littlebit/layer.py`):** `littlebit_fused` / `littlebit_fused_res` ile stage1+stage2+residual tek kernel'de, `h` threadgroup memory'de tutuluyor; `BT` batch tiling + `littlebit_binmm_tiled` ile prefill bant genişliği azaltıldı.
+2. **Benchmark CLI (`mlx_littlebit/benchmark.py`):** `python -m mlx_littlebit.benchmark <model_dir> --mode both` ile load süresi, aktif/peak RAM, prefill ve decode tok/s karşılaştırması.
+3. **Perplexity CLI (`mlx_littlebit/perplexity.py`):** `python -m mlx_littlebit.perplexity <model_dir>` ile kayan pencereli PPL ölçümü.
+4. **Fused-QKV / Phi eşlemesi (`mlx_littlebit/loading.py`):** `qkv_proj` / `gate_up_proj` <-> ayrı `q/k/v_proj` / `gate/up_proj` çift yönlü dönüşümü (`FusedLittleBitPackedLinear` + block-diagonal folded birleştirme).
+5. **fp16 güvenli yolu (`mlx_littlebit/layer.py`):** `_balance_fp16_scales` ile 2'nin kuvveti ölçek dengeleme ve taşma riskinde otomatik `bfloat16` fallback (`safe_fp16=True`).
+6. **Otomatik patch (`mlx_littlebit/patch.py`, `__init__.py`):** `MLX_LITTLEBIT_AUTO_PATCH=1` env desteği, `install_auto_patch()` / `uninstall_auto_patch()` `.pth` yardımcısı, `nn.LittleBitPackedLinear` ve `README.md` dokümantasyonu.
+7. **pytest + CI (`tests/test_mlx_littlebit.py`, `.github/workflows/ci.yml`):** Sentetik fixture ve gerçek model `skipif` testi ile `pytest` paketi ve GitHub Actions macOS-14 CI.
+8. **Paketleme/sürümleme (`pyproject.toml`, `__init__.py`, `LICENSE`):** `0.2.0` sürüm senkronu, CLI script giriş noktaları (`mlx-littlebit-convert`, `mlx-littlebit-bench`, `mlx-littlebit-ppl`), MIT lisans + Samsung Labs CC BY-NC 4.0 atıfı.
+9. **Dense dönüşüm bellek optimizasyonu (`mlx_littlebit/convert.py`):** `--tie-embeddings` ile `lm_head.weight` düşürme ve katman katman `gc.collect()`.
+10. **Packed prefill unpack cache (`mlx_littlebit/layer.py`):** `cache_unpacked` / `MLX_LITTLEBIT_UNPACK_CACHE=1` ve `clear_cache()`.
 
 ## Yeniden üretim notları
 

@@ -7,7 +7,8 @@ bit-packed binary factors and their scale vectors instead of a dense
 loads the remaining tensors into the matching mlx-lm architecture.
 
 Supported families are those mlx-lm implements and whose module paths match the
-Hugging Face checkpoint (Llama/2/3, Qwen2/2.5/3, Gemma 2/3, ...).  Every
+Hugging Face checkpoint (Llama/2/3, Qwen2/2.5/3, Gemma 2/3, Phi-3/4, ...),
+including fused/split ``qkv_proj`` and ``gate_up_proj`` mappings.  Every
 quantized linear is detected by the presence of ``<path>.U_packed`` (or the
 legacy unpacked ``<path>.U`` / ``<path>.V`` pair), so no architecture list is
 hard-coded.
@@ -18,14 +19,19 @@ import importlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
 from .binary import pack_binary, unpack_binary
-from .layer import LittleBitLinear, LittleBitPackedLinear, fold_littlebit
+from .layer import (
+    FusedLittleBitPackedLinear,
+    LittleBitLinear,
+    LittleBitPackedLinear,
+    fold_littlebit,
+)
 
 _LITTLEBIT_KEYS = (
     "quant_func",
@@ -38,6 +44,14 @@ _LITTLEBIT_KEYS = (
     "use_itq",
     "itq_n_iter",
 )
+
+# Common fused <-> split projection mappings (e.g., Phi-3, Baichuan, Qwen/Llama).
+_FUSED_TO_SPLIT = {
+    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
+    "W_pack": ("q_proj", "k_proj", "v_proj"),
+    "c_attn": ("q_proj", "k_proj", "v_proj"),
+    "gate_up_proj": ("gate_proj", "up_proj"),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +146,13 @@ def _shape_of(weights: dict, path: str, kind: str, fallback):
     if key in weights:
         return weights[key]
     return fallback
+
+
+def _has_littlebit_factors(weights: dict, path: str) -> bool:
+    return (
+        f"{path}.U_packed" in weights
+        or (f"{path}.U" in weights and f"{path}.V" in weights)
+    )
 
 
 def _extract_factors(weights: dict, path: str, out_dims: int, in_dims: int):
@@ -234,6 +255,104 @@ def _extract_packed_factors(weights: dict, path: str, out_dims: int, in_dims: in
     return factors
 
 
+def _split_fused_weights_if_needed(
+    leaves: Dict[str, nn.Module], weights: Dict[str, mx.array]
+) -> None:
+    """Split fused HF LittleBit weights (e.g. ``qkv_proj``) into separate leaves."""
+    for path in list(leaves.keys()):
+        if _has_littlebit_factors(weights, path):
+            continue
+        leaf_name = path.rsplit(".", 1)[-1]
+        parent = path.rsplit(".", 1)[0] if "." in path else ""
+        # Check if this leaf is one of the split targets of a fused key in weights.
+        for fused_name, split_names in _FUSED_TO_SPLIT.items():
+            if leaf_name not in split_names:
+                continue
+            fused_path = f"{parent}.{fused_name}" if parent else fused_name
+            if not _has_littlebit_factors(weights, fused_path):
+                continue
+            target_paths = [
+                f"{parent}.{s}" if parent else s for s in split_names
+            ]
+            if not all(
+                tp in leaves and isinstance(leaves[tp], nn.Linear)
+                for tp in target_paths
+            ):
+                continue
+
+            # Split U / U_packed / u1 / bias along output dim; share V / v1 / v2 / u2.
+            dims = [leaves[tp]["weight"].shape[0] for tp in target_paths]
+            is_packed = f"{fused_path}.U_packed" in weights
+            has_res = (
+                f"{fused_path}.U_R_packed" in weights
+                or f"{fused_path}.U_R" in weights
+            )
+
+            offset = 0
+            for tp, out_d in zip(target_paths, dims):
+                sl = slice(offset, offset + out_d)
+                offset += out_d
+                if is_packed:
+                    u_p = weights[f"{fused_path}.U_packed"][sl]
+                    weights[f"{tp}.U_packed"] = u_p
+                    if f"{fused_path}.U_shape" in weights:
+                        split_d = int(weights[f"{fused_path}.U_shape"].tolist()[1])
+                        weights[f"{tp}.U_shape"] = mx.array([out_d, split_d])
+                    for shared in ("V_packed", "V_shape", "_split_dim_final", "_eff_bit_actual"):
+                        if f"{fused_path}.{shared}" in weights:
+                            weights[f"{tp}.{shared}"] = weights[f"{fused_path}.{shared}"]
+                else:
+                    weights[f"{tp}.U"] = weights[f"{fused_path}.U"][sl]
+                    weights[f"{tp}.V"] = weights[f"{fused_path}.V"]
+
+                u1 = weights[f"{fused_path}.u1"]
+                weights[f"{tp}.u1"] = u1[:, sl] if u1.ndim == 2 else u1[sl]
+                for sc in ("u2", "v1", "v2"):
+                    weights[f"{tp}.{sc}"] = weights[f"{fused_path}.{sc}"]
+
+                if has_res:
+                    if is_packed:
+                        weights[f"{tp}.U_R_packed"] = weights[f"{fused_path}.U_R_packed"][sl]
+                        if f"{fused_path}.U_R_shape" in weights:
+                            split_d = int(weights[f"{fused_path}.U_R_shape"].tolist()[1])
+                            weights[f"{tp}.U_R_shape"] = mx.array([out_d, split_d])
+                        for shared in ("V_R_packed", "V_R_shape"):
+                            if f"{fused_path}.{shared}" in weights:
+                                weights[f"{tp}.{shared}"] = weights[f"{fused_path}.{shared}"]
+                    else:
+                        weights[f"{tp}.U_R"] = weights[f"{fused_path}.U_R"][sl]
+                        weights[f"{tp}.V_R"] = weights[f"{fused_path}.V_R"]
+                    u1_r = weights[f"{fused_path}.u1_R"]
+                    weights[f"{tp}.u1_R"] = u1_r[:, sl] if u1_r.ndim == 2 else u1_r[sl]
+                    for sc in ("u2_R", "v1_R", "v2_R"):
+                        weights[f"{tp}.{sc}"] = weights[f"{fused_path}.{sc}"]
+
+                if f"{fused_path}.bias" in weights:
+                    weights[f"{tp}.bias"] = weights[f"{fused_path}.bias"][sl]
+
+            for key in [k for k in weights if k == fused_path or k.startswith(fused_path + ".")]:
+                del weights[key]
+            break
+
+
+def _block_diag(mats: List[mx.array]) -> mx.array:
+    """Build a block-diagonal 2-D matrix from ``mats``."""
+    total_rows = sum(m.shape[0] for m in mats)
+    total_cols = sum(m.shape[1] for m in mats)
+    dtype = mats[0].dtype
+    rows_out = []
+    col_offset = 0
+    for m in mats:
+        r, c = m.shape
+        left = mx.zeros((r, col_offset), dtype=dtype) if col_offset > 0 else None
+        right_cols = total_cols - col_offset - c
+        right = mx.zeros((r, right_cols), dtype=dtype) if right_cols > 0 else None
+        parts = [p for p in (left, m, right) if p is not None]
+        rows_out.append(mx.concatenate(parts, axis=1) if len(parts) > 1 else parts[0])
+        col_offset += c
+    return mx.concatenate(rows_out, axis=0)
+
+
 def _default_fold(fold: Optional[bool]) -> bool:
     if fold is not None:
         return fold
@@ -266,83 +385,172 @@ def prepare_littlebit_model(
     updates = []
     converted = []
 
-    for path, module in tree_flatten(
-        model.leaf_modules(), is_leaf=nn.Module.is_module
-    ):
+    leaves = dict(tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module))
+    _split_fused_weights_if_needed(leaves, weights)
+
+    for path, module in leaves.items():
         if not isinstance(module, nn.Linear):
             continue
 
-        has_packed = f"{path}.U_packed" in weights
-        has_legacy = f"{path}.U" in weights and f"{path}.V" in weights
-        if not has_packed and not has_legacy:
-            continue
+        # Check for direct LittleBit factors or split sources for a fused module.
+        if _has_littlebit_factors(weights, path):
+            out_dims, in_dims = module["weight"].shape
+            bias_key = f"{path}.bias"
+            has_bias = bias_key in weights
+            dtype = weights[f"{path}.v1"].dtype
 
-        out_dims, in_dims = module["weight"].shape
-        bias_key = f"{path}.bias"
-        has_bias = bias_key in weights
-        dtype = weights[f"{path}.v1"].dtype
+            if not fold:
+                pf = _extract_packed_factors(weights, path, out_dims, in_dims)
+                new_layer = LittleBitPackedLinear(
+                    input_dims=in_dims,
+                    output_dims=out_dims,
+                    split_dim=pf["split"],
+                    residual=pf["residual"],
+                    dtype=dtype,
+                    bias=has_bias,
+                )
+                updates.append((path, new_layer))
+                converted.append(
+                    {
+                        "path": path,
+                        "split_dim": pf["split"],
+                        "residual": pf["residual"],
+                        "in_features": in_dims,
+                        "out_features": out_dims,
+                        "mode": "packed",
+                    }
+                )
+                for key in [k for k in weights if k == path or k.startswith(path + ".")]:
+                    if key != bias_key:
+                        del weights[key]
+                for name in ("U", "V", "u1", "u2", "v1", "v2"):
+                    weights[f"{path}.{name}"] = pf[name]
+                if pf["residual"]:
+                    for name in ("U_R", "V_R", "u1_R", "u2_R", "v1_R", "v2_R"):
+                        weights[f"{path}.{name}"] = pf[name]
+                continue
 
-        if not fold:
-            pf = _extract_packed_factors(weights, path, out_dims, in_dims)
-            new_layer = LittleBitPackedLinear(
-                input_dims=in_dims,
-                output_dims=out_dims,
-                split_dim=pf["split"],
-                residual=pf["residual"],
-                dtype=dtype,
+            factors, residual = _extract_factors(weights, path, out_dims, in_dims)
+            W_in, W_out = fold_littlebit(
+                factors, residual=residual, dtype=dtype, safe_fp16=True
+            )
+
+            new_layer = LittleBitLinear(
+                input_dims=W_in.shape[1],
+                output_dims=W_out.shape[0],
+                hidden_dims=W_in.shape[0],
                 bias=has_bias,
             )
             updates.append((path, new_layer))
             converted.append(
                 {
                     "path": path,
-                    "split_dim": pf["split"],
-                    "residual": pf["residual"],
-                    "in_features": in_dims,
-                    "out_features": out_dims,
-                    "mode": "packed",
+                    "split_dim": W_in.shape[0],
+                    "residual": residual,
+                    "in_features": W_in.shape[1],
+                    "out_features": W_out.shape[0],
+                    "mode": "folded",
                 }
             )
+
             for key in [k for k in weights if k == path or k.startswith(path + ".")]:
                 if key != bias_key:
                     del weights[key]
-            for name in ("U", "V"):
-                weights[f"{path}.{name}"] = pf[name]
-            for name in ("u1", "u2", "v1", "v2"):
-                weights[f"{path}.{name}"] = pf[name]
-            if pf["residual"]:
-                for name in ("U_R", "V_R", "u1_R", "u2_R", "v1_R", "v2_R"):
-                    weights[f"{path}.{name}"] = pf[name]
+            weights[f"{path}.W_in"] = W_in
+            weights[f"{path}.W_out"] = W_out
             continue
 
-        factors, residual = _extract_factors(weights, path, out_dims, in_dims)
-        W_in, W_out = fold_littlebit(factors, residual=residual, dtype=dtype)
+        # Handle mlx-lm fused linear (e.g. Phi-3 qkv_proj / gate_up_proj) when
+        # the checkpoint stores separate q_proj/k_proj/v_proj or gate_proj/up_proj.
+        leaf_name = path.rsplit(".", 1)[-1]
+        if leaf_name in _FUSED_TO_SPLIT:
+            parent = path.rsplit(".", 1)[0] if "." in path else ""
+            sub_names = _FUSED_TO_SPLIT[leaf_name]
+            sub_paths = [f"{parent}.{s}" if parent else s for s in sub_names]
+            if all(_has_littlebit_factors(weights, sp) for sp in sub_paths):
+                total_out, in_dims = module["weight"].shape
+                sub_outs = []
+                for sp in sub_paths:
+                    if f"{sp}.U_shape" in weights:
+                        sub_outs.append(int(weights[f"{sp}.U_shape"].tolist()[0]))
+                    else:
+                        sub_outs.append(weights[f"{sp}.U"].shape[0])
+                has_bias = all(f"{sp}.bias" in weights for sp in sub_paths)
+                dtype = weights[f"{sub_paths[0]}.v1"].dtype
 
-        new_layer = LittleBitLinear(
-            input_dims=W_in.shape[1],
-            output_dims=W_out.shape[0],
-            hidden_dims=W_in.shape[0],
-            bias=has_bias,
-        )
-        updates.append((path, new_layer))
-        converted.append(
-            {
-                "path": path,
-                "split_dim": W_in.shape[0],
-                "residual": residual,
-                "in_features": W_in.shape[1],
-                "out_features": W_out.shape[0],
-                "mode": "folded",
-            }
-        )
-
-        # Drop every tensor that belonged to the quantized module except an
-        # optional bias, then provide the folded matrices for load_weights.
-        for key in [k for k in weights if k == path or k.startswith(path + ".")]:
-            if key != bias_key:
-                del weights[key]
-        weights[f"{path}.W_in"] = W_in
-        weights[f"{path}.W_out"] = W_out
+                if not fold:
+                    sub_layers = []
+                    for idx, (sp, sub_out) in enumerate(zip(sub_paths, sub_outs)):
+                        pf = _extract_packed_factors(weights, sp, sub_out, in_dims)
+                        sub_bias = f"{sp}.bias" in weights
+                        sub_layers.append(
+                            LittleBitPackedLinear(
+                                input_dims=in_dims,
+                                output_dims=sub_out,
+                                split_dim=pf["split"],
+                                residual=pf["residual"],
+                                dtype=weights[f"{sp}.v1"].dtype,
+                                bias=sub_bias,
+                            )
+                        )
+                        for name in ("U", "V", "u1", "u2", "v1", "v2"):
+                            weights[f"{path}.layers.{idx}.{name}"] = pf[name]
+                        if pf["residual"]:
+                            for name in ("U_R", "V_R", "u1_R", "u2_R", "v1_R", "v2_R"):
+                                weights[f"{path}.layers.{idx}.{name}"] = pf[name]
+                        if sub_bias:
+                            weights[f"{path}.layers.{idx}.bias"] = weights[f"{sp}.bias"]
+                        for key in [k for k in weights if k == sp or k.startswith(sp + ".")]:
+                            del weights[key]
+                    updates.append((path, FusedLittleBitPackedLinear(sub_layers)))
+                    converted.append(
+                        {
+                            "path": path,
+                            "split_dim": sum(l.split_dim for l in sub_layers),
+                            "residual": any(l.residual for l in sub_layers),
+                            "in_features": in_dims,
+                            "out_features": total_out,
+                            "mode": "packed_fused",
+                        }
+                    )
+                else:
+                    w_ins, w_outs, biases = [], [], []
+                    any_res = False
+                    for sp, sub_out in zip(sub_paths, sub_outs):
+                        factors, res = _extract_factors(weights, sp, sub_out, in_dims)
+                        any_res = any_res or res
+                        wi, wo = fold_littlebit(
+                            factors, residual=res, dtype=dtype, safe_fp16=True
+                        )
+                        w_ins.append(wi)
+                        w_outs.append(wo)
+                        if has_bias:
+                            biases.append(weights[f"{sp}.bias"])
+                        for key in [k for k in weights if k == sp or k.startswith(sp + ".")]:
+                            del weights[key]
+                    W_in = mx.concatenate(w_ins, axis=0)
+                    W_out = _block_diag(w_outs)
+                    new_layer = LittleBitLinear(
+                        input_dims=in_dims,
+                        output_dims=W_out.shape[0],
+                        hidden_dims=W_in.shape[0],
+                        bias=has_bias,
+                    )
+                    updates.append((path, new_layer))
+                    weights[f"{path}.W_in"] = W_in
+                    weights[f"{path}.W_out"] = W_out
+                    if has_bias:
+                        weights[f"{path}.bias"] = mx.concatenate(biases, axis=0)
+                    converted.append(
+                        {
+                            "path": path,
+                            "split_dim": W_in.shape[0],
+                            "residual": any_res,
+                            "in_features": in_dims,
+                            "out_features": W_out.shape[0],
+                            "mode": "folded_fused",
+                        }
+                    )
 
     if updates:
         model.update_modules(tree_unflatten(updates))

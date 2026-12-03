@@ -14,11 +14,15 @@ Or use the pure-MLX layer directly::
     import mlx.nn as nn
     import mlx_littlebit
 
-    layer = mlx_littlebit.LittleBitLinear(in_dims=4096, out_dims=4096, hidden_dims=160)
+    layer = mlx_littlebit.LittleBitLinear(input_dims=4096, output_dims=4096, hidden_dims=160)
 """
+
+import os
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 from .binary import pack_binary, unpack_binary
 from .layer import (
+    FusedLittleBitPackedLinear,
     LittleBitLinear,
     LittleBitPackedLinear,
     binary_matmul,
@@ -31,14 +35,28 @@ from .loading import (
     prepare_littlebit_model,
     read_littlebit_config,
 )
-from .patch import load, patch, patch_mlx, patch_mlx_lm
+from .patch import (
+    install_auto_patch,
+    load,
+    patch,
+    patch_mlx,
+    patch_mlx_lm,
+    uninstall_auto_patch,
+)
 
-__version__ = "0.1.0"
+try:
+    __version__ = _pkg_version("mlx-littlebit")
+except PackageNotFoundError:
+    __version__ = "0.2.0"
+
+if os.environ.get("MLX_LITTLEBIT_AUTO_PATCH", "").lower() in ("1", "true", "yes"):
+    patch()
 
 __all__ = [
     "__version__",
     "LittleBitLinear",
     "LittleBitPackedLinear",
+    "FusedLittleBitPackedLinear",
     "binary_matmul",
     "fold_factors",
     "fold_littlebit",
@@ -51,5 +69,7 @@ __all__ = [
     "patch",
     "patch_mlx",
     "patch_mlx_lm",
+    "install_auto_patch",
+    "uninstall_auto_patch",
     "load",
 ]
