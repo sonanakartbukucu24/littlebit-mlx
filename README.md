@@ -10,7 +10,7 @@ Orijinal depoda özel bir `.cu` çekirdeği yok. CUDA'ya bağlı kısım, PyTorc
 |---|---|
 | `quantization/modules/littlebit.py` → `LittleBitLinear.forward` | `littlebit_mlx/layers.py` → `LittleBitLinear` |
 | `quantization/utils/binary_packer.py` (int32, lsb_first, −1→1) | `littlebit_mlx/packing.py` (aynı bit formatı) |
-| cuBLAS'ta yoğun ±1 matmul | `littlebit_mlx/kernels.py`: paketli bitleri doğrudan okuyan Metal çekirdeği |
+| cuBLAS'ta yoğun ±1 matmul | `littlebit_mlx/kernels.py`: paketli bitleri doğrudan okuyan iki Metal çekirdeği (decode için SIMD-group GEMV, prefill için döşemeli ve ölçekleri içine katan GEMM) |
 | `_compute_forward_fp16` (fp16 taşma önlemi) | Çekirdekte float32 akümülasyon, yoğun yolda fp16 için float32 |
 | `fold_for_inference()` | `mode="folded"` |
 | `quant_util.load_quantized_model` + HF `AutoModel` | `littlebit_mlx/loader.py` + mlx-lm mimarileri |
@@ -52,17 +52,18 @@ print(generate(model, tokenizer, prompt="Hello", max_tokens=50))
 
 ### Modlar
 
-- `packed` (varsayılan): Ağırlıklar 1 bit olarak kalır. Token üretimi (≤8 satır) Metal çekirdeğiyle yapılır. Prefill'de katmanın bitleri o anlık açılır ve yoğun matmul kullanılır.
-- `folded`: Ölçekler yükleme anında yoğun `W_in`/`W_out` matrislerine katlanır, tıpkı PyTorch'taki `fold_for_inference()` gibi. Prefill daha hızlıdır ama bellek 16 kat daha fazladır.
+- `packed` (varsayılan): Ağırlıklar 1 bit olarak kalır. Token üretimi (≤8 satır) SIMD-group çekirdeğiyle yapılır. Prefill'de döşemeli çekirdek bitleri threadgroup belleğinde döşeme döşeme açar ve Apple GPU'nun 8×8 matris birimiyle çarpar. `v2`, `v1·u2` ve `u1` ölçekleri ile ana/residual dal toplamı çekirdeğin içinde yapılır. Ağırlıkların yoğun kopyası hiçbir zaman oluşmaz.
+- `folded`: Ölçekler yükleme anında yoğun `W_in`/`W_out` matrislerine katlanır, tıpkı PyTorch'taki `fold_for_inference()` gibi. Prefill biraz daha hızlıdır ama bellek 16 kat daha fazladır.
 
 ## Ölçümler (Apple M4, 4096×4096 katman, bf16, 32 katman zincirli)
 
 | eff_bit | mod | M=1 (decode) | M=512 (prefill) | ağırlık belleği |
 |---|---|---|---|---|
-| 1.0 | packed | **121 µs** | 11.4 ms | **2.0 MiB** |
-| 1.0 | folded | 352 µs | 6.4 ms | 31.3 MiB |
-| 0.55 | packed | **79 µs** | 6.5 ms | **1.1 MiB** |
-| 0.1 | packed | 48 µs | 1.8 ms | **0.2 MiB** |
+| 1.0 | packed | **124 µs** | 8.5 ms | **2.0 MiB** |
+| 1.0 | folded | 354 µs | 7.4 ms | 31.3 MiB |
+| 0.55 | packed | **86 µs** | 4.4 ms | **1.1 MiB** |
+| 0.55 | folded | 205 µs | 3.9 ms | 17.1 MiB |
+| 0.1 | packed | 50 µs | 1.1 ms | **0.2 MiB** |
 | 0.1 | folded | **40 µs** | **0.6 ms** | 2.6 MiB |
 | — | yoğun bf16 | 353 µs | 6.3 ms | 32 MiB |
 
@@ -90,6 +91,13 @@ python tests/bench.py
 
 C4 pencereleri orijinal `get_c4` ile birebir aynı token'lardan oluşuyor (`tests/check_c4_windows.py`).
 
+Prefill, 2048 token, tek ileri geçiş (`tests/bench_prefill.py`):
+
+| Model | `packed` (döşemeli çekirdek) | önceki `packed` (bitleri aç + MLX matmul) | `folded` |
+|---|---|---|---|
+| Qwen3-0.6B | 902 ms (2270 tok/s) | 1078 ms | 846 ms |
+| Qwen3-8B | 8.06 s (254 tok/s) | 8.78 s | 16 GB'a sığmıyor |
+
 ### İsteğe bağlı: 4-bit embedding/lm_head (`--head-bits 4`)
 
 Orijinal LittleBit'te yok. Embedding ve `lm_head` 16-bit kalıyor ve büyük modellerde decode süresinin büyük kısmını bunlar alıyor.
@@ -106,7 +114,7 @@ Orijinal LittleBit'te yok. Embedding ve `lm_head` 16-bit kalıyor ve büyük mod
 - Sıfır-atış görevleri (`lm-eval`: ARC, PIQA, HellaSwag…) için MLX adaptörü yok; yalnızca PPL taşındı.
 - Çalıştığı yer Apple GPU (Metal); Neural Engine kullanılmaz.
 - `pytorch_model.bin` okunmaz. Önce safetensors'a kaydet.
-- Prefill `packed` modda yoğun bf16'dan yavaş. Uzun prompt'lar için `folded` kullan.
+- Prefill'de `packed`, `folded`'dan %5-20 yavaş (küçük rank'lerde daha fazla). Döşemeli çekirdek MLX'in kendi matmul'u kadar optimize değil.
 - Orijinal kod **CC BY-NC 4.0** lisanslı. Bu port ondan türetildiği için aynı ticari olmayan kullanım koşulu geçerli.
 
 ## Lisans ve atıf

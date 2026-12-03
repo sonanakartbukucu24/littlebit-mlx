@@ -100,3 +100,209 @@ def binary_matmul(x: mx.array, w_packed: mx.array, k: int) -> mx.array:
         output_dtypes=[mx.float32],
     )
     return out
+
+
+# ---------------------------------------------------------------------------
+# Tiled, fused kernel for many rows (prefill)
+#
+# The SIMD-group kernel above reads x once per output row, which only pays off
+# for a handful of tokens. For prefill this tiled GEMM computes a 64x64 output
+# tile per threadgroup: each packed 32-bit word is unpacked once into
+# threadgroup memory and reused by all 64 tokens of the tile, and the products
+# run on the GPU's 8x8 simdgroup matrix units (bf16/fp16 inputs, fp32
+# accumulation). No dense copy of the weights is ever written to device memory.
+#
+# LittleBit's scales are fused in, so a layer is two kernel launches and no
+# elementwise passes over fp32 intermediates:
+#   * xscale[g, k] multiplies x as it is loaded (v2),
+#   * wscale[g, n] multiplies the unpacked +-1 of output column n (v1*u2, u1),
+#   * SUMG adds the main and residual branches in the same accumulator.
+#
+# Threadgroup: 4 SIMD groups in a 2x2 layout, each computing 32x32 of the tile
+# as 4x4 fragments of 8x8. K advances BK columns per step.
+# ---------------------------------------------------------------------------
+
+TILED_BM, TILED_BN, TILED_BK = 64, 64, 32
+
+_TILED_HEADER = """
+#include <metal_simdgroup_matrix>
+#define UNROLL _Pragma("clang loop unroll(full)")
+"""
+
+_TILED_SOURCE = r"""
+    constexpr int BM = 64, BN = 64, BK = BKT;        // BK divides 32: a word spans 32/BK steps
+    constexpr int LDX = BK + 8;                      // Xs: [BM][BK], row-major; rows 16-byte aligned
+    constexpr int LDW = BN + 4;                      // Ws: [BK][BN], k-major (B frags, no transpose)
+    threadgroup T Xs[BM * LDX];
+    threadgroup T Ws[BK * LDW];
+    threadgroup float Os[4 * 64];                    // output staging, one 8x8 per SIMD group
+
+    const uint M = params[0];
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;  // 0..3
+    const uint sg_m = sg / 2, sg_n = sg % 2;
+    const uint n0 = threadgroup_position_in_grid.x * BN;
+    const uint m0 = threadgroup_position_in_grid.y * BM;
+    const uint gz = threadgroup_position_in_grid.z;
+    const uint g_begin = SUMG ? 0 : gz, g_end = SUMG ? G : gz + 1;
+
+    // weight-tile role: column n0 + wr, BK/2 bits of the current word slice
+    const uint wr = tid % BN, wh = tid / BN;          // wh in 0..1
+    constexpr uint WB = BK / 2;
+    const bool w_row_ok = (n0 + wr) < N;
+    // x-tile role (scalar path): 128/BK rows per pass, BK consecutive k per row
+    const uint xc = tid % BK, xr = tid / BK;
+    constexpr uint XR = 128 / BK;
+
+    simdgroup_matrix<float, 8, 8> acc[4][4];
+    UNROLL for (int i = 0; i < 4; ++i)
+        UNROLL for (int j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint g = g_begin; g < g_end; ++g) {
+        auto xg = x + (XSHARED ? 0 : (size_t)g * M * K);   // auto: MLX may pass small inputs as constant
+        auto xs = xscale + (size_t)g * K;
+        auto wrow = w + ((size_t)g * N + n0 + wr) * KW;
+        const float wsc = w_row_ok ? float(wscale[(size_t)g * N + n0 + wr]) : 0.0f;
+
+        const uint steps = (K + BK - 1) / BK;
+        for (uint st = 0; st < steps; ++st) {
+            const uint k0 = st * BK;
+            const uint wi = k0 / 32, boff = k0 % 32;
+            if (VEC) {
+                // 16-byte vector loads: each thread copies VW consecutive elements of one row
+                constexpr uint VW = 16 / sizeof(T);
+                constexpr uint PER_ROW = BK / VW;
+                for (uint e = tid; e < BM * PER_ROW; e += 128) {
+                    uint r = e / PER_ROW, c = (e % PER_ROW) * VW;
+                    uint m = m0 + r;
+                    uint4 v = uint4(0);
+                    thread T* vt = (thread T*)&v;
+                    if (m < M && k0 + c + VW <= K) {
+                        v = *(const device uint4*)(&xg[(size_t)m * K + k0 + c]);
+                    } else if (m < M) {
+                        for (uint q = 0; q < VW; ++q)
+                            vt[q] = (k0 + c + q < K) ? xg[(size_t)m * K + k0 + c + q] : T(0);
+                    }
+                    if (HAS_XSCALE) {
+                        for (uint q = 0; q < VW; ++q)
+                            if (k0 + c + q < K) vt[q] = T(float(vt[q]) * float(xs[k0 + c + q]));
+                    }
+                    *(threadgroup uint4*)(&Xs[r * LDX + c]) = v;
+                }
+            } else {
+                const uint k = k0 + xc;
+                const float sk = (HAS_XSCALE && k < K) ? float(xs[k]) : 1.0f;
+                for (uint r = xr; r < BM; r += XR) {
+                    uint m = m0 + r;
+                    T v = (m < M && k < K) ? xg[(size_t)m * K + k] : T(0);
+                    Xs[r * LDX + xc] = HAS_XSCALE ? T(float(v) * sk) : v;
+                }
+            }
+            {
+                uint bits = w_row_ok ? wrow[wi] : 0u;
+                UNROLL for (uint b = 0; b < WB; ++b) {
+                    uint c = wh * WB + b;
+                    bool valid = w_row_ok && (k0 + c < K);
+                    // consecutive threads -> consecutive n: conflict-free stores
+                    Ws[c * LDW + wr] = valid ? T(((bits >> (boff + c)) & 1u) ? -wsc : wsc) : T(0);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            UNROLL for (uint kk = 0; kk < BK; kk += 8) {
+                simdgroup_matrix<T, 8, 8> a[4], bm[4];
+                UNROLL for (int i = 0; i < 4; ++i)
+                    simdgroup_load(a[i], &Xs[(sg_m * 32 + i * 8) * LDX + kk], LDX);
+                UNROLL for (int j = 0; j < 4; ++j)
+                    simdgroup_load(bm[j], &Ws[kk * LDW + sg_n * 32 + j * 8], LDW);
+                UNROLL for (int i = 0; i < 4; ++i)
+                    UNROLL for (int j = 0; j < 4; ++j)
+                        simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Epilogue: stage each fragment in fp32, convert to OT, bounds-checked writes.
+    device OT* og = out + (SUMG ? 0 : (size_t)gz * M * N);
+    threadgroup float* stage = &Os[sg * 64];
+    const uint lane = thread_index_in_simdgroup;
+    UNROLL for (int i = 0; i < 4; ++i) {
+        UNROLL for (int j = 0; j < 4; ++j) {
+            uint mr = m0 + sg_m * 32 + i * 8, nc = n0 + sg_n * 32 + j * 8;
+            simdgroup_store(acc[i][j], stage, 8);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            UNROLL for (uint e = lane; e < 64; e += 32) {
+                uint rr = mr + e / 8, cc = nc + e % 8;
+                if (rr < M && cc < N) og[(size_t)rr * N + cc] = OT(stage[e]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+"""
+
+_TILED_KERNEL = None
+
+
+def _tiled_kernel():
+    global _TILED_KERNEL
+    if _TILED_KERNEL is None:
+        _TILED_KERNEL = mx.fast.metal_kernel(
+            name="littlebit_binary_gemm_tiled",
+            input_names=["x", "w", "xscale", "wscale", "params"],
+            output_names=["out"],
+            source=_TILED_SOURCE,
+            header=_TILED_HEADER,
+        )
+    return _TILED_KERNEL
+
+
+def binary_matmul_tiled(
+    x: mx.array,
+    w_packed: mx.array,
+    k: int,
+    xscale: mx.array | None = None,
+    wscale: mx.array | None = None,
+    sum_branches: bool = False,
+    out_dtype=mx.float32,
+    bk: int = TILED_BK,
+) -> mx.array:
+    """Fused binary GEMM for any number of rows.
+
+    x:        (G, M, K) or (M, K) shared by all branches, float type T
+    w_packed: (G, N, ceil(K/32)) uint32, bit 1 -> -1
+    xscale:   (G, K) or None    multiplies x[..., k]
+    wscale:   (G, N) or None    multiplies output column n
+    returns   (G, M, N), or (M, N) summed over branches if sum_branches
+              out[g, m, n] = wscale[g, n] * sum_k x[g, m, k] * xscale[g, k] * S[g, n, k]
+    """
+    shared = x.ndim == 2
+    M, K = x.shape[-2:]
+    if K != k:
+        raise ValueError(f"x has {K} columns, packed weight expects {k}")
+    G, N, KW = w_packed.shape
+    if KW != (K + 31) // 32 or (not shared and x.shape[0] != G):
+        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
+    has_xscale = xscale is not None
+    if xscale is None:
+        xscale = mx.zeros((G, 1), dtype=x.dtype)  # unused placeholder
+    if wscale is None:
+        wscale = mx.ones((G, N), dtype=mx.float32)
+    tn = (N + TILED_BN - 1) // TILED_BN
+    tm = (M + TILED_BM - 1) // TILED_BM
+    (out,) = _tiled_kernel()(
+        # M is a runtime input so varying prompt lengths reuse one compiled kernel.
+        inputs=[x, w_packed, xscale.astype(x.dtype), wscale, mx.array([M], dtype=mx.uint32)],
+        template=[
+            ("T", x.dtype), ("OT", out_dtype), ("N", N), ("K", K), ("KW", KW), ("G", G), ("BKT", bk),
+            # vector loads need every row start 16-byte aligned
+            ("VEC", (K * x.dtype.size) % 16 == 0 and (bk * x.dtype.size) % 16 == 0),
+            ("XSHARED", shared), ("SUMG", sum_branches), ("HAS_XSCALE", has_xscale),
+        ],
+        grid=(tn * 128, tm, 1 if sum_branches else G),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(M, N) if sum_branches else (G, M, N)],
+        output_dtypes=[out_dtype],
+    )
+    return out

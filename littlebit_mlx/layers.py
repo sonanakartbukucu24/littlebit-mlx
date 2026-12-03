@@ -13,8 +13,9 @@ along a leading "branch" axis G (1, or 2 with residual).
 
 Three execution modes:
   * "packed" (default): factors stay 1-bit. Small batches (decode) go through
-    the Metal kernel in kernels.py; larger batches (prefill) unpack the bits of
-    one layer on the fly and use MLX's dense matmul.
+    the SIMD-group Metal kernel in kernels.py; larger batches (prefill) through
+    the tiled Metal GEMM, which unpacks bits tile by tile in threadgroup memory.
+    No dense copy of the weights is made in either case.
   * "folded": scales are merged into dense W_in / W_out at load time, like the
     PyTorch fold_for_inference(). Fastest, but the factors take 16 bits each.
 """
@@ -22,7 +23,7 @@ Three execution modes:
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import MAX_M, binary_matmul
+from .kernels import MAX_M, binary_matmul, binary_matmul_tiled
 from .packing import as_uint32, pack_signs, unpack_signs
 
 MODES = ("packed", "folded")
@@ -138,7 +139,7 @@ class LittleBitLinear(nn.Module):
         elif M <= MAX_M:
             y = self._forward_kernel(x2)
         else:
-            y = self._forward_dense(x2)
+            y = self._forward_tiled(x2)
 
         y = y.astype(x.dtype)
         if "bias" in self:
@@ -151,17 +152,22 @@ class LittleBitLinear(nn.Module):
         o = binary_matmul(h, self.U_packed, self.split_dim)  # (G, M, out) f32
         return (o * self.u1).sum(axis=0)
 
-    def _forward_dense(self, x2):
-        # Unpack one layer's bits for this call only; memory stays 1 bit/weight at rest.
-        # fp16 accumulates in fp32 so the +-1 sums cannot overflow (see the
-        # PyTorch _compute_forward_fp16); bf16/fp32 have the range.
-        cdt = mx.float32 if self.dtype == mx.float16 else self.dtype
-        Vq = unpack_signs(self.V_packed, self.in_features, cdt)  # (G, s, in)
-        Uq = unpack_signs(self.U_packed, self.split_dim, cdt)  # (G, out, s)
-        xs = x2.astype(cdt)[None] * self.v2.astype(cdt)
-        h = (xs @ Vq.swapaxes(1, 2)) * self.v1u2.astype(cdt)
-        o = (h @ Uq.swapaxes(1, 2)) * self.u1.astype(cdt)
-        return o.sum(axis=0)
+    def _forward_tiled(self, x2):
+        # Two fused launches: scales and the branch sum happen inside the kernel.
+        # Accumulation is fp32, so the +-1 sums cannot overflow fp16 (what the
+        # PyTorch _compute_forward_fp16 works around). The intermediate h is
+        # bf16 for bf16 models, like the PyTorch bf16 forward; fp16 keeps it in
+        # fp32 because h can exceed the fp16 range.
+        x2 = x2.astype(self.dtype)
+        h_dtype = mx.bfloat16 if self.dtype == mx.bfloat16 else mx.float32
+        h = binary_matmul_tiled(
+            x2, self.V_packed, self.in_features,
+            xscale=self.v2[:, 0, :], wscale=self.v1u2[:, 0, :], out_dtype=h_dtype,
+        )  # (G, M, s)
+        return binary_matmul_tiled(
+            h, self.U_packed, self.split_dim,
+            wscale=self.u1[:, 0, :], sum_branches=True, out_dtype=self.dtype,
+        )  # (M, out)
 
     # ----------------------------------------------------------------- misc
     @property
