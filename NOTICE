@@ -1,0 +1,21 @@
+littlebit-mlx
+
+An MLX (Apple Silicon) inference port of LittleBit by Samsung Labs:
+  https://github.com/SamsungLabs/LittleBit
+
+  LittleBit: Ultra Low-Bit Quantization via Latent Factorization
+  Banseok Lee, Dongkyu Kim, Youngcheon You, Youngmin Kim. NeurIPS 2025.
+
+  LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment
+  Banseok Lee, Youngmin Kim. ICML 2026.
+
+The layer math, the 1-bit packing format, the checkpoint loading logic and the
+perplexity evaluation are adapted from the original repository, which is
+licensed under CC BY-NC 4.0. This port is distributed under the same license
+(see LICENSE): non-commercial use only, with attribution.
+
+Changes from the original: reimplemented for MLX instead of PyTorch/CUDA; a new
+Metal kernel computes the binary matmuls directly from the packed bits; models
+are built with mlx-lm; training (QAT) is not included.
+
+Not affiliated with or endorsed by Samsung.
