@@ -66,6 +66,17 @@ def pack_binary(tensor) -> mx.array:
     return packed.astype(mx.int32)
 
 
+def as_uint32(packed: mx.array) -> mx.array:
+    """Reinterpret ``int32`` words as ``uint32`` (bit pattern unchanged)."""
+    if packed.dtype == mx.uint32:
+        return packed
+    if packed.dtype != mx.int32:
+        raise TypeError(
+            f"packed words must be int32/uint32, got {packed.dtype}"
+        )
+    return packed.view(mx.uint32)
+
+
 def unpack_binary(packed: mx.array, shape: Sequence[int]) -> mx.array:
     """Unpack little-endian ``int32`` words back into a ``{-1, +1}`` matrix.
 
@@ -100,4 +111,4 @@ def unpack_binary(packed: mx.array, shape: Sequence[int]) -> mx.array:
     return (1.0 - 2.0 * bits.astype(mx.float32)).reshape(rows, cols)
 
 
-__all__ = ["pack_binary", "unpack_binary"]
+__all__ = ["pack_binary", "unpack_binary", "as_uint32"]

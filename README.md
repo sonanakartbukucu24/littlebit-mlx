@@ -87,12 +87,19 @@ packed = mlx_littlebit.pack_binary(mx.array([[-1, 1, 1, -1]]))   # int32 words, 
 binary = mlx_littlebit.unpack_binary(packed, [1, 4])             # float32 {-1, +1}
 ```
 
-## Packed mode: fused Metal kernel on the bits
+## Packed mode: Metal kernels on the bits
 
 By default the loader folds the factors into dense `W_in`/`W_out`. For minimum
-memory, enable the packed path: the binary factors stay as `int32` words and a
-fused Metal kernel evaluates stage 1 + stage 2 (and optional residual) directly
-on the packed bits using threadgroup memory for `h` and batch tiling for prefill.
+memory, enable the packed path: the binary factors stay bit-packed and are
+evaluated directly by two Metal kernels (`mlx_littlebit/kernels.py`):
+
+* **Decode** (`M ≤ 8` rows): one SIMD group per output row, fully parallel over
+  the output dimension, with 4-word unrolled bit extraction and fp32
+  accumulation.
+* **Prefill** (many rows): a tiled 64×64 `simdgroup_matrix` GEMM. Each packed
+  word is unpacked once into threadgroup memory and reused by all 64 tokens of
+  the tile; the `v2`, `v1·u2` and `u1` scales and the main+residual branch sum
+  are fused into the two launches. No dense copy of the weights is ever made.
 
 ```bash
 MLX_LITTLEBIT_PACKED=1 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
@@ -103,20 +110,17 @@ from mlx_littlebit import load_littlebit_model
 model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=False)
 ```
 
-Optional prefill speed/memory trade-off: set `MLX_LITTLEBIT_UNPACK_CACHE=1` (or
-`cache_unpacked=True` on `LittleBitPackedLinear`) to lazily cache folded
-matrices for large prefill batches (`batch >= 16`), and call `layer.clear_cache()`
-to release them.
-
 | 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) |
 |---|---:|---:|
-| Resident memory | 9.91 GB | **2.97 GB** |
-| Load time | 5.4 s | **0.9 s** |
-| Decode speed | ~10 tok/s | **~20 tok/s** |
-| Perplexity (119-token passage) | 13.19 | 13.19 |
+| Resident memory | 9.91 GB | **2.98 GB** |
+| Load time | 5.1 s | **1.9 s** |
+| Decode speed | ~9–10 tok/s | **~30–33 tok/s** |
+| Prefill speed (~1.1k tokens) | 416 tok/s | **380 tok/s** |
+| Perplexity (138-token passage) | 13.510 | 13.549 |
 
-On this memory-bandwidth-bound machine the packed path is also faster, because
-each decode step reads ~3 GB of weights instead of ~10 GB.
+Packed decode is ~3× faster because each step reads ~3 GB of weights instead
+of ~10 GB. Prefill is within ~10% of the folded bf16 path while using a third
+of the memory.
 
 ## Benchmark & perplexity CLIs
 
@@ -158,11 +162,11 @@ python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 | Converted layers | 252 LittleBit layers |
 | Resident model memory | 9.91 GB (bf16 folded) |
 | Decode speed | ~10 tok/s |
-| Perplexity on a 119-token passage | **13.19** (random ≈ vocab size, 151936) |
+| Perplexity on a 138-token passage | **13.51** (random ≈ vocab size, 151936) |
 | Raw completion | fluent English |
 
-Packed mode keeps the same output and perplexity at 2.97 GB / ~20 tok/s (see
-the table above).
+Packed mode runs at 2.98 GB / ~30–33 tok/s decode with essentially the same
+perplexity (13.55, a 0.3% difference from bf16 rounding in the tiled GEMM).
 
 The checkpoint is an early 0.5-epoch distillation (model card: WikiText-2 PPL
 24.48, ARC-Easy 44.4 vs 83.5 for the FP base), so its factual accuracy is
@@ -177,7 +181,7 @@ For every `nn.Linear` in the instantiated mlx‑lm architecture, the loader look
 for `<path>.U_packed` / `<path>.V_packed` (plus `*_shape` metadata) and the
 scale vectors `u1, u2, v1, v2`. When found it
 
-1. unpacks the `{-1,+1}` latent factors (`int32`, 32 values/word, LSB first),
+1. unpacks the `{-1,+1}` latent factors (`int32`/`uint32`, 32 values/word, LSB first),
 2. folds the scales into `W_in` and `W_out` (stacking the optional residual
    pair along the hidden dimension, which makes `main + residual` one pair of
    matmuls), — or, with `fold=False`, keeps the packed factors and builds a
@@ -199,10 +203,12 @@ e.g. **Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3**. The legacy unpacked format
   (`fold=False` / `MLX_LITTLEBIT_PACKED=1`) to keep the bits and run the Metal
   kernel instead — on the 8B checkpoint that is 2.97 GB instead of 9.91 GB and
   also faster here, since decode is memory-bandwidth-bound.
-* **Kernel scope**: the Metal kernel is a per-`(batch, output-row)` simdgroup
-  matmul. It favors memory over raw compute; prompt prefill re-reads the packed
-  weights once per token in the batch. This is fine for chat-sized prompts and
-  decode, but a fused/tile-over-batch kernel is the next speed step.
+* **Kernel scope**: decode uses a per-output-row SIMD-group GEMV (fully
+  parallel over the output dimension); prefill uses a 64×64 tiled
+  `simdgroup_matrix` GEMM that reuses each unpacked weight word across 64
+  tokens. This port has no CUDA-style persistent or fused-across-layers
+  kernel, but the packed path is now close to the folded bf16 prefill and ~3×
+  faster at decode.
 * **dtype**: checkpoints written by the LittleBit trainer are `bfloat16`
   (`main.py` converts non‑packed float32 tensors to bf16), and bf16 folding is
   numerically safe. If you fold a `float16` checkpoint, the reference disables
@@ -225,6 +231,7 @@ compares logits against the mathematically equivalent dense model.
 
 ## License
 
-The LittleBit reference project is CC BY‑NC 4.0. This integration only
-implements the published inference math on top of MLX; check the upstream
-license before redistributing weights or derived work.
+The LittleBit reference project is CC BY‑NC 4.0. The tiled-GEMM/GEMV Metal
+kernels in `mlx_littlebit/kernels.py` are adapted from the `littlebit_mlx`
+port (see `NOTICE`), which is also CC BY‑NC 4.0. Check the upstream license
+before redistributing this package, weights, or other derived work.
