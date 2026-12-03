@@ -25,7 +25,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_unflatten
 
-from .binary import pack_binary, unpack_binary
+from .binary import as_uint32, pack_binary, unpack_binary
 from .layer import (
     FusedLittleBitPackedLinear,
     LittleBitLinear,
@@ -91,11 +91,16 @@ def is_littlebit_checkpoint(model_path, config: Optional[dict] = None) -> bool:
     if (model_path / "littlebit_config.json").exists():
         return True
 
-    if config is None:
-        config_file = model_path / "config.json"
-        if config_file.exists():
-            with open(config_file, "r", encoding="utf-8") as f:
-                config = json.load(f)
+    # Always read config.json (a caller-supplied ``config`` may only contain
+    # overrides), then let the override win for the keys it provides.
+    merged_config: dict = {}
+    config_file = model_path / "config.json"
+    if config_file.exists():
+        with open(config_file, "r", encoding="utf-8") as f:
+            merged_config = json.load(f)
+    if config:
+        merged_config.update(config)
+    config = merged_config
     if config:
         if config.get("quant_mod") == "LittleBitLinear":
             return True
@@ -210,49 +215,79 @@ def _extract_factors(weights: dict, path: str, out_dims: int, in_dims: int):
     return factors, residual
 
 
-def _extract_packed_factors(weights: dict, path: str, out_dims: int, in_dims: int):
-    """Return packed ``int32`` factors + scales for one LittleBit linear."""
-    if f"{path}.U_packed" in weights:
-        U = weights[f"{path}.U_packed"].astype(mx.int32)
-        V = weights[f"{path}.V_packed"].astype(mx.int32)
-        if f"{path}.U_shape" in weights:
-            split = int(weights[f"{path}.U_shape"].tolist()[1])
-        elif f"{path}._split_dim_final" in weights:
-            split = int(weights[f"{path}._split_dim_final"].tolist())
-        else:
-            split = U.shape[1] * 32
-        residual = f"{path}.U_R_packed" in weights
-        if residual:
-            U_R = weights[f"{path}.U_R_packed"].astype(mx.int32)
-            V_R = weights[f"{path}.V_R_packed"].astype(mx.int32)
-    elif f"{path}.U" in weights and f"{path}.V" in weights:
-        # Legacy unpacked float factors: binarize and pack them once.
-        Uf = weights[f"{path}.U"]
-        Vf = weights[f"{path}.V"]
-        U = pack_binary(mx.where(Uf < 0, mx.array(-1.0), mx.array(1.0)))
-        V = pack_binary(mx.where(Vf < 0, mx.array(-1.0), mx.array(1.0)))
-        split = Uf.shape[1]
-        residual = f"{path}.U_R" in weights
-        if residual:
-            U_Rf = weights[f"{path}.U_R"]
-            V_Rf = weights[f"{path}.V_R"]
-            U_R = pack_binary(mx.where(U_Rf < 0, mx.array(-1.0), mx.array(1.0)))
-            V_R = pack_binary(mx.where(V_Rf < 0, mx.array(-1.0), mx.array(1.0)))
-    else:
-        raise KeyError(f"No LittleBit factors found for {path}")
+def _row(v: mx.array) -> mx.array:
+    """``(1, n)`` or ``(n,)`` -> ``(n,)`` float32."""
+    return v.astype(mx.float32).reshape(-1)
 
-    factors = dict(
-        U=U, V=V, split=split, residual=residual,
-        u1=weights[f"{path}.u1"], u2=weights[f"{path}.u2"],
-        v1=weights[f"{path}.v1"], v2=weights[f"{path}.v2"],
+
+def _u32_from_legacy(tensor: mx.array) -> mx.array:
+    """Binarize a float ``U``/``V`` factor and pack it to ``uint32`` words."""
+    signs = mx.where(
+        tensor < 0,
+        mx.array(-1.0, dtype=mx.float32),
+        mx.array(1.0, dtype=mx.float32),
     )
-    if residual:
-        factors.update(
-            U_R=U_R, V_R=V_R,
-            u1_R=weights[f"{path}.u1_R"], u2_R=weights[f"{path}.u2_R"],
-            v1_R=weights[f"{path}.v1_R"], v2_R=weights[f"{path}.v2_R"],
+    return as_uint32(pack_binary(signs))
+
+
+def _extract_packed_factors(weights: dict, path: str, out_dims: int, in_dims: int):
+    """Return stacked packed factors + fused scales for one LittleBit linear.
+
+    The main and (optional) residual pairs are stacked along a leading branch
+    axis ``G`` so the layer's kernels can sum them in one pass.
+    """
+    residual = (
+        f"{path}.U_R_packed" in weights
+        or (f"{path}.U_R" in weights and f"{path}.V_R" in weights)
+    )
+    suffixes = ("", "_R") if residual else ("",)
+
+    Vs, Us, v2s, v1u2s, u1s, splits = [], [], [], [], [], []
+    for sfx in suffixes:
+        if f"{path}.U{sfx}_packed" in weights:
+            U = as_uint32(weights[f"{path}.U{sfx}_packed"])
+            V = as_uint32(weights[f"{path}.V{sfx}_packed"])
+            if f"{path}.U{sfx}_shape" in weights:
+                split = int(weights[f"{path}.U{sfx}_shape"].tolist()[1])
+            elif f"{path}.V{sfx}_shape" in weights:
+                split = int(weights[f"{path}.V{sfx}_shape"].tolist()[0])
+            elif f"{path}._split_dim_final" in weights:
+                split = int(weights[f"{path}._split_dim_final"].tolist())
+            else:
+                # Packed rows are padded to a multiple of 32; without shape
+                # metadata this is the best available estimate.
+                split = U.shape[1] * 32
+        elif f"{path}.U{sfx}" in weights and f"{path}.V{sfx}" in weights:
+            # Legacy unpacked float factors: binarize and pack them once.
+            U = _u32_from_legacy(weights[f"{path}.U{sfx}"])
+            V = _u32_from_legacy(weights[f"{path}.V{sfx}"])
+            split = weights[f"{path}.U{sfx}"].shape[1]
+        else:
+            raise KeyError(f"No LittleBit factors found for {path}{sfx}")
+
+        splits.append(split)
+        Vs.append(V)
+        Us.append(U)
+        v2s.append(_row(weights[f"{path}.v2{sfx}"]))
+        v1u2s.append(
+            _row(weights[f"{path}.v1{sfx}"]) * _row(weights[f"{path}.u2{sfx}"])
         )
-    return factors
+        u1s.append(_row(weights[f"{path}.u1{sfx}"]))
+
+    if len(set(splits)) != 1:
+        raise ValueError(f"{path}: main/residual split_dim mismatch {splits}")
+    split = splits[0]
+
+    return dict(
+        V_packed=mx.stack(Vs),
+        U_packed=mx.stack(Us),
+        v2=mx.stack(v2s),
+        v1u2=mx.stack(v1u2s),
+        u1=mx.stack(u1s),
+        split=split,
+        residual=residual,
+        branches=len(suffixes),
+    )
 
 
 def _split_fused_weights_if_needed(
@@ -423,11 +458,11 @@ def prepare_littlebit_model(
                 for key in [k for k in weights if k == path or k.startswith(path + ".")]:
                     if key != bias_key:
                         del weights[key]
-                for name in ("U", "V", "u1", "u2", "v1", "v2"):
-                    weights[f"{path}.{name}"] = pf[name]
-                if pf["residual"]:
-                    for name in ("U_R", "V_R", "u1_R", "u2_R", "v1_R", "v2_R"):
-                        weights[f"{path}.{name}"] = pf[name]
+                weights[f"{path}.V_packed"] = pf["V_packed"]
+                weights[f"{path}.U_packed"] = pf["U_packed"]
+                weights[f"{path}.v2"] = pf["v2"].astype(dtype)
+                weights[f"{path}.v1u2"] = pf["v1u2"]
+                weights[f"{path}.u1"] = pf["u1"]
                 continue
 
             factors, residual = _extract_factors(weights, path, out_dims, in_dims)
@@ -473,6 +508,8 @@ def prepare_littlebit_model(
                 for sp in sub_paths:
                     if f"{sp}.U_shape" in weights:
                         sub_outs.append(int(weights[f"{sp}.U_shape"].tolist()[0]))
+                    elif f"{sp}.U_packed" in weights:
+                        sub_outs.append(weights[f"{sp}.U_packed"].shape[0])
                     else:
                         sub_outs.append(weights[f"{sp}.U"].shape[0])
                 has_bias = all(f"{sp}.bias" in weights for sp in sub_paths)
@@ -493,11 +530,14 @@ def prepare_littlebit_model(
                                 bias=sub_bias,
                             )
                         )
-                        for name in ("U", "V", "u1", "u2", "v1", "v2"):
-                            weights[f"{path}.layers.{idx}.{name}"] = pf[name]
-                        if pf["residual"]:
-                            for name in ("U_R", "V_R", "u1_R", "u2_R", "v1_R", "v2_R"):
-                                weights[f"{path}.layers.{idx}.{name}"] = pf[name]
+                        prefix = f"{path}.layers.{idx}"
+                        weights[f"{prefix}.V_packed"] = pf["V_packed"]
+                        weights[f"{prefix}.U_packed"] = pf["U_packed"]
+                        weights[f"{prefix}.v2"] = pf["v2"].astype(
+                            weights[f"{sp}.v1"].dtype
+                        )
+                        weights[f"{prefix}.v1u2"] = pf["v1u2"]
+                        weights[f"{prefix}.u1"] = pf["u1"]
                         if sub_bias:
                             weights[f"{path}.layers.{idx}.bias"] = weights[f"{sp}.bias"]
                         for key in [k for k in weights if k == sp or k.startswith(sp + ".")]:

@@ -165,49 +165,61 @@ def test_fold_and_fp16_safety():
     assert np.allclose(prod, ref_prod, rtol=1e-2, atol=1e-2)
 
 
-@pytest.mark.parametrize("batch", [1, 3, 18])
+def _u32(np_packed: np.ndarray) -> mx.array:
+    return mx.array(np_packed).view(mx.uint32)
+
+
+def _make_packed_layer(rng, out_d, in_d, s, residual, dtype, bias=False):
+    pairs = []
+    for _ in range(2 if residual else 1):
+        pairs.append(
+            dict(
+                U=rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32),
+                V=rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32),
+                u1=rng.standard_normal((1, out_d)).astype(np.float32),
+                u2=rng.standard_normal((1, s)).astype(np.float32),
+                v1=rng.standard_normal((1, s)).astype(np.float32),
+                v2=rng.standard_normal((1, in_d)).astype(np.float32),
+            )
+        )
+    layer = lb.LittleBitPackedLinear(
+        in_d, out_d, s, residual=residual, dtype=dtype, bias=bias
+    )
+    layer.V_packed = mx.stack([_u32(_np_pack(p["V"].astype(np.int8))) for p in pairs])
+    layer.U_packed = mx.stack([_u32(_np_pack(p["U"].astype(np.int8))) for p in pairs])
+    layer.v2 = mx.stack(
+        [mx.array(p["v2"].reshape(-1)).astype(dtype) for p in pairs]
+    )
+    layer.v1u2 = mx.stack(
+        [
+            mx.array(p["v1"].reshape(-1) * p["u2"].reshape(-1))
+            for p in pairs
+        ]
+    )
+    layer.u1 = mx.stack([mx.array(p["u1"].reshape(-1)) for p in pairs])
+    if bias:
+        layer.bias = mx.zeros((out_d,), dtype=dtype)
+    return layer, pairs
+
+
+@pytest.mark.parametrize("batch", [1, 3, 8, 9, 40, 129])
 @pytest.mark.parametrize("residual", [False, True])
-def test_packed_fused_kernel_and_cache(batch: int, residual: bool):
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 1e-5), (mx.bfloat16, 3e-2)])
+def test_packed_kernels(batch: int, residual: bool, dtype, tol: float):
+    """Decode (M<=8) and tiled (M>8) packed kernels vs the dense fold."""
     rng = np.random.default_rng(4)
     out_d, in_d, s = 24, 40, 16
-    U = rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32)
-    V = rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32)
-    u1 = rng.standard_normal((1, out_d)).astype(np.float32)
-    u2 = rng.standard_normal((1, s)).astype(np.float32)
-    v1 = rng.standard_normal((1, s)).astype(np.float32)
-    v2 = rng.standard_normal((1, in_d)).astype(np.float32)
-    W_in, W_out = _np_fold(U, V, u1, u2, v1, v2)
+    layer, pairs = _make_packed_layer(rng, out_d, in_d, s, residual, dtype)
+
     x = rng.standard_normal((batch, in_d)).astype(np.float32)
-    ref = (x @ W_in.T) @ W_out.T
-
-    layer = lb.LittleBitPackedLinear(
-        in_d, out_d, s, residual=residual, dtype=mx.float32, cache_unpacked=True
-    )
-    layer.V = mx.array(_np_pack(V.astype(np.int8)))
-    layer.U = mx.array(_np_pack(U.astype(np.int8)))
-    for name, val in dict(u1=u1, u2=u2, v1=v1, v2=v2).items():
-        setattr(layer, name, mx.array(val))
-
-    if residual:
-        Ur = rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32)
-        Vr = rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32)
-        ur1 = rng.standard_normal((1, out_d)).astype(np.float32)
-        ur2 = rng.standard_normal((1, s)).astype(np.float32)
-        vr1 = rng.standard_normal((1, s)).astype(np.float32)
-        vr2 = rng.standard_normal((1, in_d)).astype(np.float32)
-        Wi_r, Wo_r = _np_fold(Ur, Vr, ur1, ur2, vr1, vr2)
-        ref = ref + (x @ Wi_r.T) @ Wo_r.T
-        layer.V_R = mx.array(_np_pack(Vr.astype(np.int8)))
-        layer.U_R = mx.array(_np_pack(Ur.astype(np.int8)))
-        for name, val in dict(u1_R=ur1, u2_R=ur2, v1_R=vr1, v2_R=vr2).items():
-            setattr(layer, name, mx.array(val))
+    ref = np.zeros((batch, out_d), dtype=np.float32)
+    for p in pairs:
+        W_in, W_out = _np_fold(p["U"], p["V"], p["u1"], p["u2"], p["v1"], p["v2"])
+        ref += (x @ W_in.T) @ W_out.T
 
     got = np.array(layer(mx.array(x)))
-    assert np.allclose(got, ref, atol=1e-4), np.abs(got - ref).max()
-    if batch >= 16:
-        assert layer._cached_folded is not None
-        layer.clear_cache()
-        assert layer._cached_folded is None
+    err = np.abs(got - ref).max() / (np.abs(ref).max() + 1e-12)
+    assert err < tol, err
 
 
 def test_end_to_end_folded_and_packed(synthetic_checkpoint):
@@ -245,7 +257,8 @@ def test_convert_to_dense_and_tie_embeddings(synthetic_checkpoint, tmp_path: Pat
     assert "lm_head.weight" not in saved_weights
 
 
-def test_fused_qkv_mapping_roundtrip():
+@pytest.mark.parametrize("fold", [True, False])
+def test_fused_qkv_mapping_roundtrip(fold: bool):
     """Verify fused qkv_proj <-> separate q/k/v_proj preparation."""
     class SplitAttn(nn.Module):
         def __init__(self):
@@ -269,7 +282,7 @@ def test_fused_qkv_mapping_roundtrip():
         "qkv_proj.v2": mx.ones((1, 32), dtype=mx.float32),
     }
     m = SplitAttn()
-    m, weights, converted = lb.prepare_littlebit_model(m, weights, fold=True)
+    m, weights, converted = lb.prepare_littlebit_model(m, weights, fold=fold)
     assert len(converted) == 3
     m.load_weights(list(weights.items()), strict=True)
     x = mx.ones((2, 32))

@@ -14,6 +14,7 @@ before importing ``mlx_littlebit``.  Nothing is modified on disk unless
 ``site-packages``.
 """
 
+import functools
 import site
 from pathlib import Path
 
@@ -47,26 +48,17 @@ def patch_mlx_lm() -> None:
 
     original_load_model = utils.load_model
 
-    def load_model(
-        model_path,
-        lazy: bool = False,
-        strict: bool = True,
-        model_config=None,
-        get_model_classes=None,
-        trust_remote_code: bool = False,
-    ):
-        kwargs = dict(
-            lazy=lazy,
-            strict=strict,
-            model_config=model_config,
-            trust_remote_code=trust_remote_code,
-        )
-        if get_model_classes is not None:
-            kwargs["get_model_classes"] = get_model_classes
-
-        if is_littlebit_checkpoint(model_path, model_config):
-            return load_littlebit_model(model_path, **kwargs)
-        return original_load_model(model_path, **kwargs)
+    @functools.wraps(original_load_model)
+    def load_model(*args, **kwargs):
+        # Pass through the caller's exact arguments; ``load_littlebit_model``
+        # mirrors mlx-lm's signature. Keeping ``*args, **kwargs`` makes the
+        # patch survive new optional parameters added by mlx-lm releases.
+        model_path = args[0] if args else kwargs.get("model_path")
+        if model_path is not None and is_littlebit_checkpoint(
+            model_path, kwargs.get("model_config")
+        ):
+            return load_littlebit_model(*args, **kwargs)
+        return original_load_model(*args, **kwargs)
 
     load_model._mlx_littlebit_patched = True
     utils.load_model = load_model

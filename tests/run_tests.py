@@ -276,48 +276,57 @@ def test_convert_to_dense():
     print("ok  convert_to_dense -> stock mlx-lm load")
 
 
+def _u32(np_packed):
+    return mx.array(np_packed).view(mx.uint32)
+
+
 def test_packed_metal_layer():
     rng = np.random.default_rng(4)
     out_d, in_d, s = 24, 40, 16
-    U = rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32)
-    V = rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32)
-    u1 = rng.standard_normal((1, out_d)).astype(np.float32)
-    u2 = rng.standard_normal((1, s)).astype(np.float32)
-    v1 = rng.standard_normal((1, s)).astype(np.float32)
-    v2 = rng.standard_normal((1, in_d)).astype(np.float32)
-    W_in, W_out = np_fold(U, V, u1, u2, v1, v2)
-    x = rng.standard_normal((3, in_d)).astype(np.float32)
-    ref = (x @ W_in.T) @ W_out.T
+    pairs = []
+    for _ in range(2):
+        pairs.append(
+            dict(
+                U=rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32),
+                V=rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32),
+                u1=rng.standard_normal((1, out_d)).astype(np.float32),
+                u2=rng.standard_normal((1, s)).astype(np.float32),
+                v1=rng.standard_normal((1, s)).astype(np.float32),
+                v2=rng.standard_normal((1, in_d)).astype(np.float32),
+            )
+        )
 
-    layer = lb.LittleBitPackedLinear(in_d, out_d, s, residual=False, dtype=mx.float32)
-    layer.V = mx.array(np_pack(V.astype(np.int8)))
-    layer.U = mx.array(np_pack(U.astype(np.int8)))
-    for name, val in dict(u1=u1, u2=u2, v1=v1, v2=v2).items():
-        setattr(layer, name, mx.array(val))
-    got = np.array(layer(mx.array(x)))
-    assert np.allclose(got, ref, atol=1e-4), np.abs(got - ref).max()
+    for residual in (False, True):
+        used = pairs if residual else pairs[:1]
+        layer = lb.LittleBitPackedLinear(
+            in_d, out_d, s, residual=residual, dtype=mx.float32
+        )
+        layer.V_packed = mx.stack(
+            [_u32(np_pack(p["V"].astype(np.int8))) for p in used]
+        )
+        layer.U_packed = mx.stack(
+            [_u32(np_pack(p["U"].astype(np.int8))) for p in used]
+        )
+        layer.v2 = mx.stack(
+            [mx.array(p["v2"].reshape(-1)) for p in used]
+        )
+        layer.v1u2 = mx.stack(
+            [mx.array(p["v1"].reshape(-1) * p["u2"].reshape(-1)) for p in used]
+        )
+        layer.u1 = mx.stack([mx.array(p["u1"].reshape(-1)) for p in used])
 
-    # Residual path.
-    Ur = rng.choice([-1.0, 1.0], size=(out_d, s)).astype(np.float32)
-    Vr = rng.choice([-1.0, 1.0], size=(s, in_d)).astype(np.float32)
-    ur1 = rng.standard_normal((1, out_d)).astype(np.float32)
-    ur2 = rng.standard_normal((1, s)).astype(np.float32)
-    vr1 = rng.standard_normal((1, s)).astype(np.float32)
-    vr2 = rng.standard_normal((1, in_d)).astype(np.float32)
-    Wi_r, Wo_r = np_fold(Ur, Vr, ur1, ur2, vr1, vr2)
-    ref_r = ref + (x @ Wi_r.T) @ Wo_r.T
-    layer2 = lb.LittleBitPackedLinear(in_d, out_d, s, residual=True, dtype=mx.float32)
-    layer2.V = mx.array(np_pack(V.astype(np.int8)))
-    layer2.U = mx.array(np_pack(U.astype(np.int8)))
-    layer2.V_R = mx.array(np_pack(Vr.astype(np.int8)))
-    layer2.U_R = mx.array(np_pack(Ur.astype(np.int8)))
-    vals = dict(u1=u1, u2=u2, v1=v1, v2=v2,
-                u1_R=ur1, u2_R=ur2, v1_R=vr1, v2_R=vr2)
-    for name, val in vals.items():
-        setattr(layer2, name, mx.array(val))
-    got2 = np.array(layer2(mx.array(x)))
-    assert np.allclose(got2, ref_r, atol=1e-4), np.abs(got2 - ref_r).max()
-    print("ok  packed Metal kernel layer (main + residual)")
+        # Decode path (M <= MAX_M) and tiled prefill path (M > MAX_M).
+        for M in (1, 3, 40):
+            x = rng.standard_normal((M, in_d)).astype(np.float32)
+            ref = np.zeros((M, out_d), dtype=np.float32)
+            for p in used:
+                W_in, W_out = np_fold(
+                    p["U"], p["V"], p["u1"], p["u2"], p["v1"], p["v2"]
+                )
+                ref += (x @ W_in.T) @ W_out.T
+            got = np.array(layer(mx.array(x)))
+            assert np.allclose(got, ref, atol=1e-4), (residual, M, np.abs(got - ref).max())
+    print("ok  packed Metal kernels (decode + tiled, main + residual)")
 
 
 def test_end_to_end_packed_load():

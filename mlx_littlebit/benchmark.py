@@ -66,19 +66,13 @@ def run_single_benchmark(
     prompt: str,
     prompt_repeat: int = 1,
     max_tokens: int = 64,
-    unpack_cache: bool = False,
 ) -> Dict[str, float]:
     """Run a single benchmark pass in either ``folded`` or ``packed`` mode."""
     patch()
     from mlx_lm import load, stream_generate
 
     prev_packed = os.environ.get("MLX_LITTLEBIT_PACKED")
-    prev_cache = os.environ.get("MLX_LITTLEBIT_UNPACK_CACHE")
     os.environ["MLX_LITTLEBIT_PACKED"] = "1" if packed else "0"
-    if unpack_cache:
-        os.environ["MLX_LITTLEBIT_UNPACK_CACHE"] = "1"
-    else:
-        os.environ.pop("MLX_LITTLEBIT_UNPACK_CACHE", None)
 
     try:
         _clear_cache()
@@ -137,10 +131,6 @@ def run_single_benchmark(
             os.environ.pop("MLX_LITTLEBIT_PACKED", None)
         else:
             os.environ["MLX_LITTLEBIT_PACKED"] = prev_packed
-        if prev_cache is None:
-            os.environ.pop("MLX_LITTLEBIT_UNPACK_CACHE", None)
-        else:
-            os.environ["MLX_LITTLEBIT_UNPACK_CACHE"] = prev_cache
 
 
 def _print_report(results: List[Dict[str, float]]) -> None:
@@ -202,11 +192,6 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--max-tokens", type=int, default=64, help="Tokens to generate"
     )
-    parser.add_argument(
-        "--unpack-cache",
-        action="store_true",
-        help="Enable MLX_LITTLEBIT_UNPACK_CACHE=1 in packed mode",
-    )
     args = parser.parse_args(argv)
 
     if args.mode == "auto":
@@ -231,7 +216,6 @@ def main(argv=None) -> None:
             prompt=args.prompt,
             prompt_repeat=args.prompt_repeat,
             max_tokens=args.max_tokens,
-            unpack_cache=args.unpack_cache if packed else False,
         )
         results.append(res)
 

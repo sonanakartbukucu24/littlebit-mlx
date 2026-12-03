@@ -31,7 +31,8 @@ y = u1 · ( ( (x·v2) @ Vᵀ) · (v1·u2) ) @ Uᵀ  (+ residual çifti)
 | Dosya | İçerik |
 |---|---|
 | `mlx_littlebit/binary.py` | `pack_binary` / `unpack_binary` (int32, 32 değer/kelime, LSB‑first; referans packer ile birebir) |
-| `mlx_littlebit/layer.py` | `LittleBitLinear`, `fold_factors` / `fold_littlebit` (`safe_fp16` dahil), `LittleBitPackedLinear` + füzyonlu/tiled Metal kernelleri (`littlebit_fused`, `littlebit_fused_res`, `littlebit_binmm_tiled`), `FusedLittleBitPackedLinear`, opsiyonel prefill unpack cache |
+| `mlx_littlebit/kernels.py` | Decode için SIMD-group GEMV (`binary_matmul`, `M <= 8`, çıktı satırı başına tam paralel), prefill için 64×64 `simdgroup_matrix` tiled GEMM (`binary_matmul_tiled`, ölçekler + branch toplamı kernel içinde). Tasarım `littlebit_mlx` portundan uyarlanmıştır (CC BY-NC 4.0 atıfı dosyada). |
+| `mlx_littlebit/layer.py` | `LittleBitLinear`, `fold_factors` / `fold_littlebit` (`safe_fp16` dahil), `LittleBitPackedLinear` (G=1/2 dallı stacked `uint32` paketli depolama), `FusedLittleBitPackedLinear` |
 | `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; `fold=True` dense / `fold=False` packed mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_littlebit_model()` |
 | `mlx_littlebit/patch.py` | `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear`, `mlx_lm.utils.load_model` yaması, `MLX_LITTLEBIT_AUTO_PATCH=1` & `.pth` yardımcısı |
 | `mlx_littlebit/convert.py` | LittleBit → dense MLX safetensors (`--tie-embeddings` ve bellek optimizasyonlu), CLI |
@@ -57,11 +58,12 @@ Mod seçimi:
 
 | | Folded (dense bf16) | Packed (Metal) |
 |---|---:|---:|
-| RAM | 9.91 GB | **2.97 GB** |
-| Yükleme | ~5.4 s | **~0.9–1.6 s** |
-| Hız | ~10 tok/s | **~20 tok/s** (≈50 ms/token) |
-| PPL (119 token passage) | 13.19 | **13.19** |
-| Üretilen metin | aynı | **birebir aynı** |
+| RAM | 9.91 GB | **2.98 GB** |
+| Yükleme | 5.1 s | **1.9 s** |
+| Decode | ~9–10 tok/s | **~30–33 tok/s** (≈30 ms/token) |
+| Prefill (~1.1k token) | 416 tok/s | **380 tok/s** |
+| PPL (138 token passage) | 13.510 | 13.549 |
+| Üretilen metin | aynı | ~aynı (bf16 tiled yuvarlama) |
 
 - Gerçek checkpoint header + tek katman byte doğrulaması: `U_packed` int32,
   `*_shape` I64, ölçekler BF16; unpack sonucu tam `{-1,+1}`; fold sonlu/makul.
@@ -106,15 +108,17 @@ print(generate(model, tok, prompt="The capital of France is", max_tokens=32))
    LittleBit formatı değil.
 3. **Bellek seçimi otomatik değil:** `fold` varsayılan `True`; paketli mod
    (`MLX_LITTLEBIT_PACKED=1` / `fold=False`) opt‑in.
-4. **Doğrulama durumu:** Eklenen tüm modüller `py_compile` ile sözdizimi
-   doğrulamasından geçti; çalışma zamanı `pytest`, benchmark ve perplexity
-   komutları `mlx` kurulu yerel ortamda çalıştırılmayı bekliyor.
+4. **Doğrulama durumu:** `python tests/run_tests.py` tüm testleri geçiyor
+   (decode + tiled kernel, residual, folded/packed uçtan uca, fused QKV,
+   convert). Gerçek 8B modelde benchmark ve perplexity çalıştırıldı; sonuçlar
+   yukarıdaki tabloda. Yerelde `pytest` kurulu değil — CI `macos-14` üzerinde
+   pytest ile çalışıyor.
 
 ## Yapılanlar (eklenen geliştirmeler)
 
 Tüm öncelikli yapılacaklar uygulandı:
 
-1. **Füzyonlu Metal kernel (`mlx_littlebit/layer.py`):** `littlebit_fused` / `littlebit_fused_res` ile stage1+stage2+residual tek kernel'de, `h` threadgroup memory'de tutuluyor; `BT` batch tiling + `littlebit_binmm_tiled` ile prefill bant genişliği azaltıldı.
+1. **Packed kernel yeniden tasarımı (`mlx_littlebit/kernels.py`):** Eski tek-threadgroup'lu `littlebit_fused` kernel'i decode'da GPU'nun tek çekirdeğine sıkışıyordu (ölçülen 1.1 tok/s). Yerine (a) decode için çıktı satırı başına SIMD-group GEMV ve (b) prefill için 64×64 `simdgroup_matrix` tiled GEMM geldi. 8B'de decode 1.1 → **~30–33 tok/s**, prefill 9.9 → **380 tok/s** (~1.1k token).
 2. **Benchmark CLI (`mlx_littlebit/benchmark.py`):** `python -m mlx_littlebit.benchmark <model_dir> --mode both` ile load süresi, aktif/peak RAM, prefill ve decode tok/s karşılaştırması.
 3. **Perplexity CLI (`mlx_littlebit/perplexity.py`):** `python -m mlx_littlebit.perplexity <model_dir>` ile kayan pencereli PPL ölçümü.
 4. **Fused-QKV / Phi eşlemesi (`mlx_littlebit/loading.py`):** `qkv_proj` / `gate_up_proj` <-> ayrı `q/k/v_proj` / `gate/up_proj` çift yönlü dönüşümü (`FusedLittleBitPackedLinear` + block-diagonal folded birleştirme).
@@ -123,7 +127,7 @@ Tüm öncelikli yapılacaklar uygulandı:
 7. **pytest + CI (`tests/test_mlx_littlebit.py`, `.github/workflows/ci.yml`):** Sentetik fixture ve gerçek model `skipif` testi ile `pytest` paketi ve GitHub Actions macOS-14 CI.
 8. **Paketleme/sürümleme (`pyproject.toml`, `__init__.py`, `LICENSE`):** `0.2.0` sürüm senkronu, CLI script giriş noktaları (`mlx-littlebit-convert`, `mlx-littlebit-bench`, `mlx-littlebit-ppl`), MIT lisans + Samsung Labs CC BY-NC 4.0 atıfı.
 9. **Dense dönüşüm bellek optimizasyonu (`mlx_littlebit/convert.py`):** `--tie-embeddings` ile `lm_head.weight` düşürme ve katman katman `gc.collect()`.
-10. **Packed prefill unpack cache (`mlx_littlebit/layer.py`):** `cache_unpacked` / `MLX_LITTLEBIT_UNPACK_CACHE=1` ve `clear_cache()`.
+10. **Prefill unpack cache kaldırıldı:** Tiled GEMM prefill'i folded'a yaklaştırdığı için `cache_unpacked` / `MLX_LITTLEBIT_UNPACK_CACHE` / `clear_cache()` gereksiz kaldı ve 10 GB'a çıkan bellek tepesini önlüyor.
 
 ## Yeniden üretim notları
 
