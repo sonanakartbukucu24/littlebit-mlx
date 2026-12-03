@@ -1,0 +1,17 @@
+# Downloaded model checkpoints (large)
+models/
+*.safetensors
+*.gguf
+*.bin
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# macOS
+.DS_Store

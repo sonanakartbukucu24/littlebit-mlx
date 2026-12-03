@@ -1,0 +1,129 @@
+"""Convert a LittleBit checkpoint into a plain dense MLX checkpoint.
+
+This is the universal-compatibility path: each folded LittleBit layer is merged
+into a single dense weight ``W = W_out @ W_in`` so that *stock* mlx-lm (without
+this patch) can load the result.  The trade-off is that the low-rank /
+low-bit memory savings are lost; use the runtime loader
+(:func:`mlx_littlebit.patch_mlx_lm`) if you want to keep them.
+
+Usage::
+
+    python -m mlx_littlebit.convert --src path/to/littlebit --dst out_dir
+"""
+
+import argparse
+import json
+import shutil
+from pathlib import Path
+
+import mlx.core as mx
+
+from .layer import fold_littlebit
+from .loading import (
+    _extract_factors,
+    _load_weights,
+    is_littlebit_checkpoint,
+    read_littlebit_config,
+)
+
+_COPY_FILES = (
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "added_tokens.json",
+)
+
+
+def _quant_prefixes(weights: dict):
+    prefixes = set()
+    for key in weights:
+        if key.endswith(".U_packed"):
+            prefixes.add(key[: -len(".U_packed")])
+        elif key.endswith(".U") and f"{key[:-2]}.V" in weights:
+            prefixes.add(key[: -len(".U")])
+    return sorted(prefixes)
+
+
+def convert_to_dense(src, dst, dtype=mx.bfloat16) -> Path:
+    """Merge LittleBit factors into dense weights and write an mlx-lm model."""
+    src = Path(src)
+    dst = Path(dst)
+    if not is_littlebit_checkpoint(src):
+        raise ValueError(f"{src} does not look like a LittleBit checkpoint")
+
+    dst.mkdir(parents=True, exist_ok=True)
+    weights = _load_weights(src)
+
+    for path in _quant_prefixes(weights):
+        # Infer out/in dims from the checkpoint layout.
+        if f"{path}.U_shape" in weights:
+            out_dims = int(weights[f"{path}.U_shape"].tolist()[0])
+        else:
+            out_dims = weights[f"{path}.U"].shape[0]
+        if f"{path}.V_shape" in weights:
+            in_dims = int(weights[f"{path}.V_shape"].tolist()[1])
+        else:
+            in_dims = weights[f"{path}.V"].shape[1]
+
+        factors, residual = _extract_factors(weights, path, out_dims, in_dims)
+        W_in, W_out = fold_littlebit(factors, residual=residual, dtype=mx.float32)
+        merged = (W_out @ W_in).astype(dtype)
+
+        bias = weights.get(f"{path}.bias")
+        for key in [k for k in weights if k == path or k.startswith(path + ".")]:
+            del weights[key]
+        weights[f"{path}.weight"] = merged
+        if bias is not None:
+            weights[f"{path}.bias"] = bias
+
+    out_file = dst / "model.safetensors"
+    mx.save_safetensors(str(out_file), weights)
+
+    config = json.loads((src / "config.json").read_text(encoding="utf-8"))
+    for key in (
+        "quant_func", "quant_mod", "eff_bit", "split_dim", "residual",
+        "kv_factor", "min_split_dim", "use_itq", "itq_n_iter",
+        "quantization_config", "quantization", "auto_map",
+    ):
+        config.pop(key, None)
+    (dst / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    # Keep the quantization description for provenance, but stock mlx-lm
+    # ignores it.
+    littlebit = read_littlebit_config(src)
+    (dst / "littlebit_source_config.json").write_text(
+        json.dumps(littlebit, indent=2), encoding="utf-8"
+    )
+
+    for name in _COPY_FILES:
+        candidate = src / name
+        if candidate.exists():
+            shutil.copy2(candidate, dst / name)
+
+    return dst
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Convert a LittleBit checkpoint to dense MLX safetensors"
+    )
+    parser.add_argument("--src", required=True, help="LittleBit checkpoint directory")
+    parser.add_argument("--dst", required=True, help="Output directory")
+    parser.add_argument(
+        "--dtype", default="bfloat16", choices=["float32", "float16", "bfloat16"]
+    )
+    args = parser.parse_args(argv)
+
+    dtype = {
+        "float32": mx.float32,
+        "float16": mx.float16,
+        "bfloat16": mx.bfloat16,
+    }[args.dtype]
+    out = convert_to_dense(args.src, args.dst, dtype=dtype)
+    print(f"Wrote dense MLX checkpoint to {out}")
+
+
+if __name__ == "__main__":
+    main()

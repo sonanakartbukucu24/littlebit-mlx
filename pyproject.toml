@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-littlebit"
+version = "0.1.0"
+description = "Run Samsung Labs LittleBit sub-1-bit quantized models with MLX / mlx-lm"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "mlx>=0.20",
+    "mlx-lm>=0.20",
+]
+
+[project.optional-dependencies]
+test = ["numpy"]
+
+[project.scripts]
+mlx-littlebit-convert = "mlx_littlebit.convert:main"
+
+[tool.setuptools]
+packages = ["mlx_littlebit"]

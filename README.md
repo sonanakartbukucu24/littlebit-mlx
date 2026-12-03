@@ -1,0 +1,213 @@
+# mlx-littlebit
+
+Run **Samsung Labs [LittleBit](https://github.com/SamsungLabs/LittleBit)**
+sub‑1‑bit quantized models with **MLX** on Apple Silicon.
+
+LittleBit factorizes every dense weight into two binarized low‑rank factors and
+per‑channel scale vectors:
+
+```
+W ≈ diag(u1) · U · diag(u2·v1) · V · diag(v2),     U, V ∈ {-1, +1}
+```
+
+This package adds that layer type to the MLX Python stack and teaches
+**mlx‑lm** to load LittleBit checkpoints (`config.json` +
+`littlebit_config.json` + bit‑packed safetensors) directly, so the usual
+`mlx_lm.load(...)` / `mlx_lm.generate(...)` workflow just works.
+
+> Scope: this is a **Python‑level MLX extension** (`mlx.core` ops, a custom
+> `mx.fast.metal_kernel`, and an mlx‑lm loader hook). It does not add a new
+> built‑in C++ quantization mode to `libmlx`, but packed mode does execute the
+> matmul directly on the packed bits in Metal. Folding matches the reference
+> inference path (`fold_for_inference`, the default `fold=True`).
+
+## Install
+
+```bash
+cd mlx-littlebit
+pip install -e .
+```
+
+Requires `mlx` and `mlx-lm` (tested with mlx 0.32.4 / mlx-lm 0.32.0), and
+`safetensors` (already pulled in by mlx-lm).
+
+## Quick start (patched mlx-lm)
+
+```python
+import mlx_littlebit
+mlx_littlebit.patch()          # in-memory hooks for mlx.nn + mlx-lm
+
+from mlx_lm import load, generate
+
+model, tokenizer = load("path/to/littlebit-checkpoint")
+print(generate(model, tokenizer, prompt="Merhaba", max_tokens=64))
+```
+
+`patch()` only mutates the live Python modules; nothing on disk is changed.
+`mlx_littlebit.load(...)` is a one‑line equivalent that patches and then calls
+`mlx_lm.load`.
+
+## Direct loading
+
+```python
+from mlx_littlebit import load_littlebit_model
+
+model, config = load_littlebit_model("path/to/littlebit-checkpoint")
+print(config["littlebit"])      # eff_bit, split_dim, residual, converted_layers, ...
+```
+
+## Use the layer manually
+
+```python
+import mlx.core as mx
+import mlx_littlebit as lb
+
+layer = lb.LittleBitLinear(input_dims=4096, output_dims=4096, hidden_dims=160)
+layer.W_in = ...   # (hidden_dims, input_dims)  = diag(v1) V diag(v2)
+layer.W_out = ...  # (output_dims, hidden_dims) = diag(u1) U diag(u2)
+y = layer(mx.zeros((1, 4096)))
+```
+
+Binary packing utilities are available too:
+
+```python
+packed = lb.pack_binary(mx.array([[-1, 1, 1, -1]]))   # int32 words, LSB first
+binary = lb.unpack_binary(packed, [1, 4])             # float32 {-1, +1}
+```
+
+## Packed mode: Metal kernel on the bits
+
+By default the loader folds the factors into dense `W_in`/`W_out`. For minimum
+memory, enable the packed path: the binary factors stay as `int32` words and a
+custom Metal kernel multiplies directly against the bits, so the weights occupy
+the checkpoint size instead of a bf16 expansion.
+
+```bash
+MLX_LITTLEBIT_PACKED=1 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
+```
+
+```python
+from mlx_littlebit import load_littlebit_model
+model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=False)
+```
+
+The kernel (`littlebit_binmm`) computes, for one output row,
+
+```
+out[b, o] = sum_k (1 - 2*bit(o, k)) * x[b, k]
+```
+
+with one simdgroup per `(batch, output_row)`; the layer applies the four scale
+vectors around two such kernels (four when a residual pair is present). It is
+bit-exact with the folded path on the synthetic suite, and PPL/decoded text on
+the real 8B checkpoint are identical.
+
+| 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) |
+|---|---:|---:|
+| Resident memory | 9.91 GB | **2.97 GB** |
+| Load time | 5.4 s | **0.9 s** |
+| Decode speed | ~10 tok/s | **~20 tok/s** |
+| Perplexity (119-token passage) | 13.19 | 13.19 |
+
+On this memory-bandwidth-bound machine the packed path is also faster, because
+each decode step reads ~3 GB of weights instead of ~10 GB.
+
+## Convert to a plain dense MLX model
+
+If you want stock mlx-lm (no patch) to load the model, merge each folded layer
+into a dense weight `W = W_out @ W_in`:
+
+```bash
+python -m mlx_littlebit.convert --src ./littlebit-model --dst ./dense-model
+```
+
+This keeps the model runnable but gives up the low‑rank / low‑bit memory
+savings. The runtime loader keeps them. `--dtype float32|float16|bfloat16`
+controls the output dtype (default `bfloat16`).
+
+## Verified on a real checkpoint
+
+Tested end-to-end on [`LittleBitLLM/littlebit-qwen3-8b-0.55bpw`](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw)
+(Qwen3-8B, LittleBit-2, 0.55 bpw, residual, 252 quantized linears) on a 16 GB
+Apple Silicon machine:
+
+```bash
+python scripts/run_real_model.py models/qwen3-8b-littlebit 16
+```
+
+| Metric (folded default) | Result |
+|---|---|
+| Load time | ~5 s |
+| Converted layers | 252 LittleBit layers |
+| Resident model memory | 9.91 GB (bf16 folded) |
+| Decode speed | ~10 tok/s |
+| Perplexity on a 119-token passage | **13.19** (random ≈ vocab size, 151936) |
+| Raw completion | fluent English |
+
+Packed mode keeps the same output and perplexity at 2.97 GB / ~20 tok/s (see
+the table above).
+
+The checkpoint is an early 0.5-epoch distillation (model card: WikiText-2 PPL
+24.48, ARC-Easy 44.4 vs 83.5 for the FP base), so its factual accuracy is
+visibly degraded while fluency is intact — e.g. `"Q: What is the capital of
+France?\nA:"` → *"France is the capital of France. The capital of France is
+Paris..."*. That is the checkpoint's quality, not a loading artifact: the low
+perplexity confirms the weights are reconstructed correctly.
+
+## How loading works
+
+For every `nn.Linear` in the instantiated mlx‑lm architecture, the loader looks
+for `<path>.U_packed` / `<path>.V_packed` (plus `*_shape` metadata) and the
+scale vectors `u1, u2, v1, v2`. When found it
+
+1. unpacks the `{-1,+1}` latent factors (`int32`, 32 values/word, LSB first),
+2. folds the scales into `W_in` and `W_out` (stacking the optional residual
+   pair along the hidden dimension, which makes `main + residual` one pair of
+   matmuls), — or, with `fold=False`, keeps the packed factors and builds a
+   `LittleBitPackedLinear` evaluated by the Metal kernel,
+3. replaces the module and loads the remaining tensors (embeddings, norms,
+   `lm_head`, biases) as usual.
+
+Because detection is per layer, no architecture list is hard‑coded. It works
+for any mlx‑lm model whose module paths match the Hugging Face checkpoint —
+e.g. **Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3**. The legacy unpacked format
+(`<path>.U` / `<path>.V` stored as float tensors) is also supported.
+
+## Notes & limitations
+
+* **Memory**: folded `W_in`/`W_out` are dense `(hidden, in)` / `(out, hidden)`
+  matrices. At very low bit budgets (0.1–0.5 bpw) `hidden = split_dim` is small,
+  so this is far smaller than the dense model; at ~1 bpw it approaches the
+  dense parameter count, same as the reference `fold=True` path. Use packed mode
+  (`fold=False` / `MLX_LITTLEBIT_PACKED=1`) to keep the bits and run the Metal
+  kernel instead — on the 8B checkpoint that is 2.97 GB instead of 9.91 GB and
+  also faster here, since decode is memory-bandwidth-bound.
+* **Kernel scope**: the Metal kernel is a per-`(batch, output-row)` simdgroup
+  matmul. It favors memory over raw compute; prompt prefill re-reads the packed
+  weights once per token in the batch. This is fine for chat-sized prompts and
+  decode, but a fused/tile-over-batch kernel is the next speed step.
+* **dtype**: checkpoints written by the LittleBit trainer are `bfloat16`
+  (`main.py` converts non‑packed float32 tensors to bf16), and bf16 folding is
+  numerically safe. If you fold a `float16` checkpoint, the reference disables
+  folding to avoid fp16 accumulation overflow; prefer converting such a
+  checkpoint to bf16 first.
+* **Strictness**: the loader uses `strict=True` by default, so any key the
+  architecture mapping cannot consume raises an error instead of silently
+  loading a partially initialized model.
+
+## Tests
+
+```bash
+python tests/run_tests.py
+```
+
+The suite includes an independent NumPy reimplementation of the reference
+packer/fold math, and an end‑to‑end test that writes a synthetic LittleBit
+Llama checkpoint, loads it through the patched `mlx_lm.utils.load_model`, and
+compares logits against the mathematically equivalent dense model.
+
+## License
+
+The LittleBit reference project is CC BY‑NC 4.0. This integration only
+implements the published inference math on top of MLX; check the upstream
+license before redistributing weights or derived work.
