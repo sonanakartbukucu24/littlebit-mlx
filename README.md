@@ -47,6 +47,11 @@ print(generate(model, tokenizer, prompt="Merhaba", max_tokens=64))
 `mlx_littlebit.load(...)` is a one‑line equivalent that patches and then calls
 `mlx_lm.load`.
 
+For zero-boilerplate startup, set `MLX_LITTLEBIT_AUTO_PATCH=1` before importing
+`mlx_littlebit` (or call `mlx_littlebit.install_auto_patch()` once to register a
+`.pth` hook in `site-packages` so `MLX_LITTLEBIT_AUTO_PATCH=1` patches on
+interpreter startup).
+
 ## Direct loading
 
 ```python
@@ -56,13 +61,20 @@ model, config = load_littlebit_model("path/to/littlebit-checkpoint")
 print(config["littlebit"])      # eff_bit, split_dim, residual, converted_layers, ...
 ```
 
-## Use the layer manually
+## Use `nn.LittleBitLinear` directly
+
+After `mlx_littlebit.patch()` (or `mlx_littlebit.patch_mlx()`), both
+`nn.LittleBitLinear` and `nn.LittleBitPackedLinear` are available directly on
+`mlx.nn`:
 
 ```python
 import mlx.core as mx
-import mlx_littlebit as lb
+import mlx.nn as nn
+import mlx_littlebit
 
-layer = lb.LittleBitLinear(input_dims=4096, output_dims=4096, hidden_dims=160)
+mlx_littlebit.patch_mlx()
+
+layer = nn.LittleBitLinear(input_dims=4096, output_dims=4096, hidden_dims=160)
 layer.W_in = ...   # (hidden_dims, input_dims)  = diag(v1) V diag(v2)
 layer.W_out = ...  # (output_dims, hidden_dims) = diag(u1) U diag(u2)
 y = layer(mx.zeros((1, 4096)))
@@ -71,16 +83,16 @@ y = layer(mx.zeros((1, 4096)))
 Binary packing utilities are available too:
 
 ```python
-packed = lb.pack_binary(mx.array([[-1, 1, 1, -1]]))   # int32 words, LSB first
-binary = lb.unpack_binary(packed, [1, 4])             # float32 {-1, +1}
+packed = mlx_littlebit.pack_binary(mx.array([[-1, 1, 1, -1]]))   # int32 words, LSB first
+binary = mlx_littlebit.unpack_binary(packed, [1, 4])             # float32 {-1, +1}
 ```
 
-## Packed mode: Metal kernel on the bits
+## Packed mode: fused Metal kernel on the bits
 
 By default the loader folds the factors into dense `W_in`/`W_out`. For minimum
 memory, enable the packed path: the binary factors stay as `int32` words and a
-custom Metal kernel multiplies directly against the bits, so the weights occupy
-the checkpoint size instead of a bf16 expansion.
+fused Metal kernel evaluates stage 1 + stage 2 (and optional residual) directly
+on the packed bits using threadgroup memory for `h` and batch tiling for prefill.
 
 ```bash
 MLX_LITTLEBIT_PACKED=1 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
@@ -91,16 +103,10 @@ from mlx_littlebit import load_littlebit_model
 model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=False)
 ```
 
-The kernel (`littlebit_binmm`) computes, for one output row,
-
-```
-out[b, o] = sum_k (1 - 2*bit(o, k)) * x[b, k]
-```
-
-with one simdgroup per `(batch, output_row)`; the layer applies the four scale
-vectors around two such kernels (four when a residual pair is present). It is
-bit-exact with the folded path on the synthetic suite, and PPL/decoded text on
-the real 8B checkpoint are identical.
+Optional prefill speed/memory trade-off: set `MLX_LITTLEBIT_UNPACK_CACHE=1` (or
+`cache_unpacked=True` on `LittleBitPackedLinear`) to lazily cache folded
+matrices for large prefill batches (`batch >= 16`), and call `layer.clear_cache()`
+to release them.
 
 | 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) |
 |---|---:|---:|
@@ -112,18 +118,29 @@ the real 8B checkpoint are identical.
 On this memory-bandwidth-bound machine the packed path is also faster, because
 each decode step reads ~3 GB of weights instead of ~10 GB.
 
+## Benchmark & perplexity CLIs
+
+```bash
+# Compare folded vs packed (load time, active/peak RAM, prefill & decode tok/s)
+python -m mlx_littlebit.benchmark models/qwen3-8b-littlebit --mode both
+
+# Evaluate sliding-window perplexity
+python -m mlx_littlebit.perplexity models/qwen3-8b-littlebit --packed
+```
+
 ## Convert to a plain dense MLX model
 
 If you want stock mlx-lm (no patch) to load the model, merge each folded layer
 into a dense weight `W = W_out @ W_in`:
 
 ```bash
-python -m mlx_littlebit.convert --src ./littlebit-model --dst ./dense-model
+python -m mlx_littlebit.convert --src ./littlebit-model --dst ./dense-model --tie-embeddings
 ```
 
 This keeps the model runnable but gives up the low‑rank / low‑bit memory
 savings. The runtime loader keeps them. `--dtype float32|float16|bfloat16`
-controls the output dtype (default `bfloat16`).
+controls the output dtype (default `bfloat16`), and `--tie-embeddings` drops
+redundant `lm_head.weight` when `model.embed_tokens.weight` is present.
 
 ## Verified on a real checkpoint
 

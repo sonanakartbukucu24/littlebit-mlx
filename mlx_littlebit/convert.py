@@ -9,12 +9,15 @@ low-bit memory savings are lost; use the runtime loader
 Usage::
 
     python -m mlx_littlebit.convert --src path/to/littlebit --dst out_dir
+    python -m mlx_littlebit.convert --src path/to/littlebit --dst out_dir --tie-embeddings
 """
 
 import argparse
+import gc
 import json
 import shutil
 from pathlib import Path
+from typing import Optional
 
 import mlx.core as mx
 
@@ -46,14 +49,31 @@ def _quant_prefixes(weights: dict):
     return sorted(prefixes)
 
 
-def convert_to_dense(src, dst, dtype=mx.bfloat16) -> Path:
-    """Merge LittleBit factors into dense weights and write an mlx-lm model."""
+def convert_to_dense(
+    src,
+    dst,
+    dtype=mx.bfloat16,
+    tie_embeddings: Optional[bool] = None,
+) -> Path:
+    """Merge LittleBit factors into dense weights and write an mlx-lm model.
+
+    Args:
+        src: Source LittleBit checkpoint directory.
+        dst: Destination directory for dense MLX safetensors.
+        dtype: Output weight dtype (default ``mx.bfloat16``).
+        tie_embeddings: If ``True``, drop ``lm_head.weight`` when
+            ``model.embed_tokens.weight`` is present and set
+            ``tie_word_embeddings: true`` in ``config.json`` (saves ~1.2–2.5 GB
+            on large-vocab models like Qwen3-8B). If ``None``, respects the
+            source ``config.json`` setting.
+    """
     src = Path(src)
     dst = Path(dst)
     if not is_littlebit_checkpoint(src):
         raise ValueError(f"{src} does not look like a LittleBit checkpoint")
 
     dst.mkdir(parents=True, exist_ok=True)
+    config = json.loads((src / "config.json").read_text(encoding="utf-8"))
     weights = _load_weights(src)
 
     for path in _quant_prefixes(weights):
@@ -68,20 +88,43 @@ def convert_to_dense(src, dst, dtype=mx.bfloat16) -> Path:
             in_dims = weights[f"{path}.V"].shape[1]
 
         factors, residual = _extract_factors(weights, path, out_dims, in_dims)
-        W_in, W_out = fold_littlebit(factors, residual=residual, dtype=mx.float32)
+        W_in, W_out = fold_littlebit(
+            factors, residual=residual, dtype=mx.float32, safe_fp16=False
+        )
         merged = (W_out @ W_in).astype(dtype)
+        mx.eval(merged)
 
         bias = weights.get(f"{path}.bias")
         for key in [k for k in weights if k == path or k.startswith(path + ".")]:
             del weights[key]
         weights[f"{path}.weight"] = merged
         if bias is not None:
-            weights[f"{path}.bias"] = bias
+            weights[f"{path}.bias"] = bias.astype(dtype) if bias.dtype != dtype else bias
+
+        del factors, W_in, W_out
+        gc.collect()
+
+    # Memory optimization for large-vocab models (e.g. Qwen3-8B ~152k vocab):
+    # drop redundant lm_head.weight when tying word embeddings.
+    should_tie = (
+        tie_embeddings
+        if tie_embeddings is not None
+        else bool(config.get("tie_word_embeddings", False))
+    )
+    if (
+        should_tie
+        and "lm_head.weight" in weights
+        and "model.embed_tokens.weight" in weights
+    ):
+        del weights["lm_head.weight"]
+        config["tie_word_embeddings"] = True
+        gc.collect()
 
     out_file = dst / "model.safetensors"
     mx.save_safetensors(str(out_file), weights)
+    del weights
+    gc.collect()
 
-    config = json.loads((src / "config.json").read_text(encoding="utf-8"))
     for key in (
         "quant_func", "quant_mod", "eff_bit", "split_dim", "residual",
         "kv_factor", "min_split_dim", "use_itq", "itq_n_iter",
@@ -114,6 +157,12 @@ def main(argv=None):
     parser.add_argument(
         "--dtype", default="bfloat16", choices=["float32", "float16", "bfloat16"]
     )
+    parser.add_argument(
+        "--tie-embeddings",
+        action="store_true",
+        default=None,
+        help="Tie lm_head.weight to model.embed_tokens.weight to save memory",
+    )
     args = parser.parse_args(argv)
 
     dtype = {
@@ -121,7 +170,9 @@ def main(argv=None):
         "float16": mx.float16,
         "bfloat16": mx.bfloat16,
     }[args.dtype]
-    out = convert_to_dense(args.src, args.dst, dtype=dtype)
+    out = convert_to_dense(
+        args.src, args.dst, dtype=dtype, tie_embeddings=args.tie_embeddings
+    )
     print(f"Wrote dense MLX checkpoint to {out}")
 
 
