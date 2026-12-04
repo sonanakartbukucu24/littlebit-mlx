@@ -37,7 +37,11 @@ import mlx.nn as nn
 
 from .binary import as_uint32
 from .kernels import MAX_M, binary_matmul as _binary_matmul
-from .kernels import binary_matmul_tiled
+from .kernels import (
+    binary_matmul_sum,
+    binary_matmul_tiled,
+    binary_matmul_wscale,
+)
 
 _F32 = mx.float32
 _FP16_SAFE_MAX = 1e4
@@ -296,12 +300,23 @@ class LittleBitPackedLinear(nn.Module):
         xt = x2.astype(self.dtype)
 
         if M <= MAX_M:
-            # Decode: fully parallel SIMD-group GEMV over output rows.
+            # Decode: two fully parallel SIMD-group GEMVs. Input/output scales,
+            # the branch sum and the bias all live inside the kernels, so a
+            # layer is exactly two launches instead of ~six.
+            # Apply the input scale once, outside the GEMV: fusing it into
+            # stage 1 repeats the multiply for every latent row and is ~30%
+            # slower on the 8B checkpoint.
             xs = xt[None] * self.v2[:, None, :]  # (G, M, in)
-            h = _binary_matmul(xs, self.V_packed, self.input_dims)  # (G, M, s)
-            h = h * self.v1u2[:, None, :]
-            o = _binary_matmul(h, self.U_packed, self.split_dim)  # (G, M, out)
-            y = (o * self.u1[:, None, :]).sum(axis=0)
+            h = binary_matmul_wscale(
+                xs, self.V_packed, self.input_dims, self.v1u2
+            )  # (G, M, s)
+            y = binary_matmul_sum(
+                h, self.U_packed, self.split_dim, self.u1,
+                bias=self.bias if "bias" in self else None,
+            )  # (M, out)
+            y = y.astype(x.dtype)
+            return y.reshape(*lead, self.output_dims)
+
         else:
             # Prefill: tiled simdgroup GEMM, scales and branch sum fused in.
             h_dtype = mx.bfloat16 if self.dtype == mx.bfloat16 else mx.float32

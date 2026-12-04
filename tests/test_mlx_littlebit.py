@@ -244,6 +244,19 @@ def test_end_to_end_folded_and_packed(synthetic_checkpoint):
     assert float(mx.max(mx.abs(out_dense - model_p(ids)))) < 1e-3
 
 
+def test_packed_head_quantization(synthetic_checkpoint):
+    root, cfg, _, _ = synthetic_checkpoint
+    model, config = lb.load_littlebit_model(
+        root, fold=False, head_bits=8, head_group_size=32
+    )
+    assert config["littlebit"]["head_bits"] == 8
+    assert isinstance(model.lm_head, nn.QuantizedLinear)
+    assert isinstance(model.model.embed_tokens, nn.QuantizedEmbedding)
+    out = model(mx.array([[1, 5, 9, 12]]))
+    mx.eval(out)
+    assert out.shape[-1] == cfg["vocab_size"]
+
+
 def test_convert_to_dense_and_tie_embeddings(synthetic_checkpoint, tmp_path: Path):
     from mlx_littlebit.convert import convert_to_dense
 

@@ -192,7 +192,16 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--max-tokens", type=int, default=64, help="Tokens to generate"
     )
+    parser.add_argument(
+        "--head-bits",
+        type=int,
+        default=None,
+        help="Quantize embeddings/lm_head to N bits (e.g. 4) in packed mode",
+    )
     args = parser.parse_args(argv)
+
+    if args.head_bits:
+        os.environ["MLX_LITTLEBIT_HEAD_BITS"] = str(args.head_bits)
 
     if args.mode == "auto":
         env_packed = os.environ.get("MLX_LITTLEBIT_PACKED", "").lower() in (

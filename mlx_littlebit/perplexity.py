@@ -96,6 +96,12 @@ def main(argv=None) -> None:
         action="store_true",
         help="Force packed Metal mode (MLX_LITTLEBIT_PACKED=1)",
     )
+    parser.add_argument(
+        "--head-bits",
+        type=int,
+        default=None,
+        help="Quantize embeddings/lm_head to N bits (e.g. 4) in packed mode",
+    )
     args = parser.parse_args(argv)
 
     if args.file is not None:
@@ -109,6 +115,8 @@ def main(argv=None) -> None:
 
     if args.packed:
         os.environ["MLX_LITTLEBIT_PACKED"] = "1"
+    if args.head_bits:
+        os.environ["MLX_LITTLEBIT_HEAD_BITS"] = str(args.head_bits)
 
     patch()
     from mlx_lm import load

@@ -47,7 +47,7 @@ from .patch import (
 try:
     __version__ = _pkg_version("mlx-littlebit")
 except PackageNotFoundError:
-    __version__ = "0.3.0"
+    __version__ = "0.4.0"
 
 if os.environ.get("MLX_LITTLEBIT_AUTO_PATCH", "").lower() in ("1", "true", "yes"):
     patch()

@@ -608,16 +608,26 @@ def load_littlebit_model(
     get_model_classes: Optional[Callable[[dict], Tuple[Any, Any]]] = None,
     trust_remote_code: bool = False,
     fold: Optional[bool] = None,
+    head_bits: Optional[int] = None,
+    head_group_size: int = 64,
 ):
     """Load a local LittleBit checkpoint as an mlx-lm model.
 
     Mirrors :func:`mlx_lm.utils.load_model` but understands the LittleBit
     packed weight layout.  Set ``fold=False`` (or ``MLX_LITTLEBIT_PACKED=1``)
     to keep the binary factors packed and evaluate them with the Metal kernel.
+
+    LittleBit leaves the token embeddings and ``lm_head`` dense (16-bit).  On a
+    large-vocabulary model they make up most of the decode bandwidth, so
+    ``head_bits=4`` (or ``MLX_LITTLEBIT_HEAD_BITS=4``) quantizes those with
+    mlx-lm's group quantization at a small perplexity cost.
     """
     from mlx_lm.utils import _get_classes, load_config
 
     fold = _default_fold(fold)
+    if head_bits is None:
+        env_bits = os.environ.get("MLX_LITTLEBIT_HEAD_BITS", "").strip()
+        head_bits = int(env_bits) if env_bits else None
     model_path = Path(model_path)
     config = load_config(model_path)
     if model_config:
@@ -657,6 +667,18 @@ def load_littlebit_model(
     model.eval()
     model.load_weights(list(weights.items()), strict=strict)
 
+    if head_bits:
+        # LittleBit keeps embeddings/lm_head dense; quantizing them removes
+        # most of the remaining per-token weight bandwidth on large vocabs.
+        nn.quantize(
+            model,
+            group_size=head_group_size,
+            bits=head_bits,
+            class_predicate=lambda path, module: isinstance(
+                module, (nn.Embedding, nn.Linear)
+            ),
+        )
+
     # Release the (possibly still memory-mapped) checkpoint tensors before
     # forcing the folded model to materialize, to keep peak memory lower.
     del weights
@@ -669,6 +691,9 @@ def load_littlebit_model(
     config["littlebit"] = read_littlebit_config(model_path)
     config["littlebit"]["converted_layers"] = len(converted)
     config["littlebit"]["mode"] = "folded" if fold else "packed"
+    if head_bits:
+        config["littlebit"]["head_bits"] = head_bits
+        config["littlebit"]["head_group_size"] = head_group_size
     return model, config
 
 
