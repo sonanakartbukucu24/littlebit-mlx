@@ -217,6 +217,20 @@ for any mlx‑lm model whose module paths match the Hugging Face checkpoint —
 e.g. **Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3**. The legacy unpacked format
 (`<path>.U` / `<path>.V` stored as float tensors) is also supported.
 
+## First-class MLX / mlx-lm integration
+
+`integration/` contains patches that embed the runtime directly into the MLX
+and mlx-lm source trees (pinned to `mlx v0.32.4` and `mlx-lm v0.32.0`):
+
+- `mlx.nn.LittleBitLinear` / `mlx.nn.LittleBitPackedLinear` exported from the
+  MLX source tree (Python-level, uses `mx.fast.metal_kernel`; no C++ rebuild),
+- `mlx_lm.utils.load_model` dispatches LittleBit checkpoints natively, so
+  stock `mlx_lm.generate --model <checkpoint>` works without monkeypatching,
+  `.pth` hooks or environment variables.
+
+See [`integration/README.md`](integration/README.md) for apply/test commands
+and the option precedence (`fold`, `head_bits` via config or env).
+
 ## Notes & limitations
 
 * **Memory**: folded `W_in`/`W_out` are dense `(hidden, in)` / `(out, hidden)`

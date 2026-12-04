@@ -43,6 +43,10 @@ _LITTLEBIT_KEYS = (
     "min_split_dim",
     "use_itq",
     "itq_n_iter",
+    # Optional runtime options (also accepted in littlebit_config.json).
+    "fold",
+    "head_bits",
+    "head_group_size",
 )
 
 # Common fused <-> split projection mappings (e.g., Phi-3, Baichuan, Qwen/Llama).
@@ -83,8 +87,16 @@ def read_littlebit_config(model_path) -> dict:
     return merged
 
 
-def is_littlebit_checkpoint(model_path, config: Optional[dict] = None) -> bool:
-    """Return ``True`` when ``model_path`` looks like a LittleBit checkpoint."""
+def is_littlebit_checkpoint(
+    model_path, config: Optional[dict] = None, inspect_tensors: bool = True
+) -> bool:
+    """Return ``True`` when ``model_path`` looks like a LittleBit checkpoint.
+
+    ``inspect_tensors=False`` skips the safetensors header scan (the expensive
+    last-resort check) so callers on a hot loading path can detect config/files
+    only. ``littlebit_config.json`` and the config markers are still honoured,
+    and the scan is only skipped for checkpoints that carry neither.
+    """
     model_path = Path(model_path)
     if not model_path.is_dir():
         return False
@@ -112,6 +124,9 @@ def is_littlebit_checkpoint(model_path, config: Optional[dict] = None) -> bool:
             return True
         if "eff_bit" in config and "quant_func" in config:
             return True
+
+    if not inspect_tensors:
+        return False
 
     # Last resort: inspect the safetensors header without loading tensors.
     try:
@@ -388,14 +403,16 @@ def _block_diag(mats: List[mx.array]) -> mx.array:
     return mx.concatenate(rows_out, axis=0)
 
 
-def _default_fold(fold: Optional[bool]) -> bool:
-    """Packed is the default; ``MLX_LITTLEBIT_PACKED=0`` opts into folded."""
+def _default_fold(fold: Optional[bool], options: Optional[dict] = None) -> bool:
+    """Resolve the load mode with precedence explicit > env > config > packed."""
     if fold is not None:
         return fold
     packed = os.environ.get("MLX_LITTLEBIT_PACKED")
-    if packed is None:
-        return False
-    return packed.lower() not in ("1", "true", "yes")
+    if packed is not None:
+        return packed.lower() not in ("1", "true", "yes")
+    if options is not None and "fold" in options:
+        return bool(options["fold"])
+    return False
 
 
 def prepare_littlebit_model(
@@ -628,11 +645,17 @@ def load_littlebit_model(
     """
     from mlx_lm.utils import _get_classes, load_config
 
-    fold = _default_fold(fold)
+    model_path = Path(model_path)
+    options = read_littlebit_config(model_path)
+    fold = _default_fold(fold, options)
     if head_bits is None:
         env_bits = os.environ.get("MLX_LITTLEBIT_HEAD_BITS", "").strip()
-        head_bits = int(env_bits) if env_bits else None
-    model_path = Path(model_path)
+        if env_bits:
+            head_bits = int(env_bits)
+        elif "head_bits" in options:
+            head_bits = int(options["head_bits"])
+    if head_group_size == 64 and "head_group_size" in options:
+        head_group_size = int(options["head_group_size"])
     config = load_config(model_path)
     if model_config:
         config.update(model_config)

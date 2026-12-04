@@ -1,0 +1,1214 @@
+diff --git a/NOTICE-littlebit.md b/NOTICE-littlebit.md
+new file mode 100644
+index 0000000..6308d9a
+--- /dev/null
++++ b/NOTICE-littlebit.md
+@@ -0,0 +1,17 @@
++# LittleBit integration notice
++
++This tree contains a Python-level LittleBit sub-1-bit quantization integration:
++
++- `python/mlx/nn/layers/littlebit.py`
++- `python/mlx/nn/layers/littlebit_impl/` (`binary.py`, `kernels.py`, `layer.py`)
++
++It is vendored from the `mlx-littlebit` project and implements Samsung Labs'
++LittleBit inference math (https://github.com/SamsungLabs/LittleBit).
++
++The tiled `simdgroup_matrix` GEMM and the SIMD-group GEMV in `kernels.py` are
++adapted from the `littlebit_mlx` port
++(https://github.com/SamsungLabs/LittleBit), which is derived from
++Samsung Labs' LittleBit and distributed under **CC BY-NC 4.0**. That adapted
++kernel code remains subject to CC BY-NC 4.0. Upstream MLX itself is MIT
++(Apple Inc.); this notice must be retained alongside the LittleBit files.
++Check the upstream terms before redistributing this tree or LittleBit weights.
+diff --git a/python/mlx/nn/layers/__init__.py b/python/mlx/nn/layers/__init__.py
+index 25b96c0..3920d62 100644
+--- a/python/mlx/nn/layers/__init__.py
++++ b/python/mlx/nn/layers/__init__.py
+@@ -73,6 +73,11 @@ from mlx.nn.layers.distributed import (
+ from mlx.nn.layers.dropout import Dropout, Dropout2d, Dropout3d
+ from mlx.nn.layers.embedding import Embedding
+ from mlx.nn.layers.linear import Bilinear, Identity, Linear
++from mlx.nn.layers.littlebit import (
++    FusedLittleBitPackedLinear,
++    LittleBitLinear,
++    LittleBitPackedLinear,
++)
+ from mlx.nn.layers.normalization import (
+     BatchNorm,
+     GroupNorm,
+diff --git a/python/mlx/nn/layers/littlebit.py b/python/mlx/nn/layers/littlebit.py
+new file mode 100644
+index 0000000..2489344
+--- /dev/null
++++ b/python/mlx/nn/layers/littlebit.py
+@@ -0,0 +1,48 @@
++"""LittleBit sub-1-bit quantized layers.
++
++LittleBit approximates a dense weight ``W`` with two binarized low-rank factors
++and per-channel scales:
++
++    W ~= diag(u1) U diag(u2 * v1) V diag(v2)
++
++with an optional residual factor pair. :class:`LittleBitLinear` stores the
++folded dense factors (two matmuls), while :class:`LittleBitPackedLinear` keeps
++the factors bit-packed and evaluates them with Metal kernels (decode GEMV for
++small batches, tiled ``simdgroup_matrix`` GEMM for prefill).
++
++This module is vendored from the ``mlx-littlebit`` project. The kernel design
++is adapted from the ``littlebit_mlx`` port (CC BY-NC 4.0), which derives from
++Samsung Labs' LittleBit; see ``NOTICE-littlebit.md`` at the repository root.
++"""
++
++from .littlebit_impl import (
++    MAX_M,
++    FusedLittleBitPackedLinear,
++    LittleBitLinear,
++    LittleBitPackedLinear,
++    as_uint32,
++    binary_matmul,
++    binary_matmul_sum,
++    binary_matmul_tiled,
++    binary_matmul_wscale,
++    fold_factors,
++    fold_littlebit,
++    pack_binary,
++    unpack_binary,
++)
++
++__all__ = [
++    "MAX_M",
++    "LittleBitLinear",
++    "LittleBitPackedLinear",
++    "FusedLittleBitPackedLinear",
++    "binary_matmul",
++    "binary_matmul_sum",
++    "binary_matmul_tiled",
++    "binary_matmul_wscale",
++    "fold_factors",
++    "fold_littlebit",
++    "pack_binary",
++    "unpack_binary",
++    "as_uint32",
++]
+diff --git a/python/mlx/nn/layers/littlebit_impl/__init__.py b/python/mlx/nn/layers/littlebit_impl/__init__.py
+new file mode 100644
+index 0000000..0a1fd8b
+--- /dev/null
++++ b/python/mlx/nn/layers/littlebit_impl/__init__.py
+@@ -0,0 +1,38 @@
++"""Vendored LittleBit core (layers, binary packing and Metal kernels).
++
++Ported from the ``mlx-littlebit`` project. The kernels are adapted from the
++``littlebit_mlx`` port (CC BY-NC 4.0), which derives from Samsung Labs'
++LittleBit; see ``NOTICE-littlebit.md`` at the repository root.
++"""
++
++from .binary import as_uint32, pack_binary, unpack_binary
++from .kernels import (
++    MAX_M,
++    binary_matmul_sum,
++    binary_matmul_tiled,
++    binary_matmul_wscale,
++)
++from .layer import (
++    FusedLittleBitPackedLinear,
++    LittleBitLinear,
++    LittleBitPackedLinear,
++    binary_matmul,
++    fold_factors,
++    fold_littlebit,
++)
++
++__all__ = [
++    "MAX_M",
++    "LittleBitLinear",
++    "LittleBitPackedLinear",
++    "FusedLittleBitPackedLinear",
++    "binary_matmul",
++    "binary_matmul_sum",
++    "binary_matmul_tiled",
++    "binary_matmul_wscale",
++    "fold_factors",
++    "fold_littlebit",
++    "pack_binary",
++    "unpack_binary",
++    "as_uint32",
++]
+diff --git a/python/mlx/nn/layers/littlebit_impl/binary.py b/python/mlx/nn/layers/littlebit_impl/binary.py
+new file mode 100644
+index 0000000..d9eb2a0
+--- /dev/null
++++ b/python/mlx/nn/layers/littlebit_impl/binary.py
+@@ -0,0 +1,114 @@
++"""Packing helpers for LittleBit binary latent factors.
++
++LittleBit stores each binarized latent factor ``U`` / ``V`` as a bit-packed
++``int32`` matrix (32 consecutive ``{-1, +1}`` values per word, least
++significant bit first), exactly like
++``LittleBit/quantization/utils/binary_packer.py``.  Rows are zero-padded to a
++multiple of 32 with ``+1`` (which becomes bit ``0``).
++"""
++
++from typing import Sequence
++
++import mlx.core as mx
++
++_BITS_PER_WORD = 32
++
++
++def _shifts() -> mx.array:
++    return mx.arange(_BITS_PER_WORD, dtype=mx.int32)
++
++
++def _shape_tuple(shape) -> tuple[int, int]:
++    # ``*_shape`` tensors are stored as int64 (torch.long).  Accept both an
++    # mlx array and a plain Python sequence.
++    if isinstance(shape, mx.array):
++        values = shape.tolist()
++    else:
++        values = list(shape)
++    if len(values) != 2:
++        raise ValueError(f"Expected a 2-D shape, got {values!r}")
++    return int(values[0]), int(values[1])
++
++
++def pack_binary(tensor) -> mx.array:
++    """Pack a ``{-1, +1}`` matrix into little-endian ``int32`` words.
++
++    Args:
++        tensor: A 2-D array (``mlx.core.array`` or anything convertible to one)
++            whose entries are exactly ``-1`` or ``+1``.
++
++    Returns:
++        ``int32`` array of shape ``(rows, ceil(cols / 32))``.
++    """
++    if not isinstance(tensor, mx.array):
++        tensor = mx.array(tensor)
++    if tensor.ndim != 2:
++        raise ValueError(f"Expected a 2-D tensor, got shape {tensor.shape}")
++
++    rows, cols = tensor.shape
++    t = tensor.astype(mx.int32)
++    # +1 -> 0, -1 -> 1
++    bits = mx.floor_divide(1 - t, 2)
++
++    words = (cols + _BITS_PER_WORD - 1) // _BITS_PER_WORD
++    pad = words * _BITS_PER_WORD - cols
++    if pad:
++        # Padding with +1 (bit 0) matches the reference implementation.
++        bits = mx.concatenate(
++            [bits, mx.zeros((rows, pad), dtype=mx.int32)], axis=1
++        )
++
++    bits = bits.reshape(rows, words, _BITS_PER_WORD)
++    weights = mx.left_shift(mx.array([1], dtype=mx.int64), mx.arange(
++        _BITS_PER_WORD, dtype=mx.int64
++    ))
++    packed = (bits.astype(mx.int64) * weights).sum(axis=2)
++    return packed.astype(mx.int32)
++
++
++def as_uint32(packed: mx.array) -> mx.array:
++    """Reinterpret ``int32`` words as ``uint32`` (bit pattern unchanged)."""
++    if packed.dtype == mx.uint32:
++        return packed
++    if packed.dtype != mx.int32:
++        raise TypeError(
++            f"packed words must be int32/uint32, got {packed.dtype}"
++        )
++    return packed.view(mx.uint32)
++
++
++def unpack_binary(packed: mx.array, shape: Sequence[int]) -> mx.array:
++    """Unpack little-endian ``int32`` words back into a ``{-1, +1}`` matrix.
++
++    Args:
++        packed: ``int32`` array of shape ``(rows, words_per_row)``.
++        shape: The original ``(rows, cols)`` shape.
++
++    Returns:
++        ``float32`` array of shape ``shape`` with values ``-1.0`` / ``+1.0``.
++    """
++    rows, cols = _shape_tuple(shape)
++    if packed.ndim != 2:
++        raise ValueError(f"Expected a 2-D packed tensor, got {packed.shape}")
++    if packed.shape[0] != rows:
++        raise ValueError(
++            f"Packed row count {packed.shape[0]} does not match shape {rows}"
++        )
++
++    words = packed.shape[1]
++    expected_words = (cols + _BITS_PER_WORD - 1) // _BITS_PER_WORD
++    if words != expected_words:
++        raise ValueError(
++            f"Packed word count {words} does not match {expected_words} for "
++            f"{cols} columns"
++        )
++
++    shifts = _shifts()
++    # Right shifting a signed int32 then masking low bit yields the correct bit
++    # even when the top bit is set (two's complement sign extension).
++    bits = (packed[:, :, None] >> shifts) & 1
++    bits = bits.reshape(rows, words * _BITS_PER_WORD)[:, :cols]
++    return (1.0 - 2.0 * bits.astype(mx.float32)).reshape(rows, cols)
++
++
++__all__ = ["pack_binary", "unpack_binary", "as_uint32"]
+diff --git a/python/mlx/nn/layers/littlebit_impl/kernels.py b/python/mlx/nn/layers/littlebit_impl/kernels.py
+new file mode 100644
+index 0000000..534ecc5
+--- /dev/null
++++ b/python/mlx/nn/layers/littlebit_impl/kernels.py
+@@ -0,0 +1,570 @@
++"""Metal kernels for LittleBit binary matmuls.
++
++Two execution paths, both reading the 1-bit packed factors directly (no dense
++copy of the weights is ever materialised):
++
++* :func:`binary_matmul` -- SIMD-group GEMV for the decode case (``M <= MAX_M``).
++  One SIMD group computes one output row ``n`` for all ``M`` input tokens in
++  parallel, so the grid has ``N * G`` threadgroups instead of squeezing the
++  whole layer into one threadgroup.
++* :func:`binary_matmul_tiled` -- tiled GEMM for prefill (many rows). Each
++  threadgroup computes a 64x64 output tile with the GPU's 8x8 simdgroup matrix
++  units; packed words are unpacked once into threadgroup memory and reused by
++  all tokens of the tile. The LittleBit scales (``v2`` on the input,
++  ``v1*u2`` / ``u1`` on the intermediate/output) and the main+residual branch
++  sum are fused into the two launches.
++
++The tiled-GEMM design follows the ``littlebit_mlx`` port
++(https://github.com/SamsungLabs/LittleBit, CC BY-NC 4.0), which in
++turn derives from Samsung Labs' LittleBit (CC BY-NC 4.0).
++"""
++
++import os
++
++import mlx.core as mx
++
++# Largest row count handled by the GEMV kernel; above it the tiled GEMM is
++# faster (it reuses unpacked weights across tokens).
++MAX_M = 8
++
++# Threads per threadgroup for the decode GEMV pair (8 output rows per 256).
++GEMV_THREADGROUP = int(os.environ.get("MLX_LITTLEBIT_GEMV_TG", "256"))
++
++_SOURCE = r"""
++    const uint n = thread_position_in_grid.x / 32;
++    const uint lane = thread_position_in_grid.x % 32;
++    const uint g = thread_position_in_grid.y;
++    if (n >= N) {
++        return;
++    }
++
++    float acc[M];
++    for (int m = 0; m < M; ++m) {
++        acc[m] = 0.0f;
++    }
++
++    const device uint* wrow = w + ((size_t)g * N + n) * KW;
++    const device T* xg = x + (size_t)g * M * K;
++
++    uint wi = 0;
++    // Main loop: four words per step, all fully inside K.
++    for (; (wi + 4) * 32 <= K; wi += 4) {
++        uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
++        float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
++        uint k = wi * 32 + lane;
++        for (int m = 0; m < M; ++m) {
++            const device T* xm = xg + (size_t)m * K + k;
++            acc[m] += s0 * float(xm[0]) + s1 * float(xm[32]) + s2 * float(xm[64]) + s3 * float(xm[96]);
++        }
++    }
++    // Tail: remaining words, last one possibly partial.
++    for (; wi < KW; ++wi) {
++        uint k = wi * 32 + lane;
++        if (k < K) {
++            float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
++            for (int m = 0; m < M; ++m) {
++                acc[m] += s * float(xg[(size_t)m * K + k]);
++            }
++        }
++    }
++
++    for (int m = 0; m < M; ++m) {
++        float r = simd_sum(acc[m]);
++        if (lane == 0) {
++            out[((size_t)g * M + m) * N + n] = r;
++        }
++    }
++"""
++
++_KERNEL = None
++
++
++def _kernel():
++    global _KERNEL
++    if _KERNEL is None:
++        _KERNEL = mx.fast.metal_kernel(
++            name="littlebit_binary_matmul",
++            input_names=["x", "w"],
++            output_names=["out"],
++            source=_SOURCE,
++        )
++    return _KERNEL
++
++
++def binary_matmul(x: mx.array, w_packed: mx.array, k: int) -> mx.array:
++    """``x @ S^T`` where ``S`` is a ``{-1,+1}`` matrix stored bit-packed.
++
++    Args:
++        x: ``(G, M, K)`` float activations, ``M <= MAX_M``.
++        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words, bit 1 -> -1.
++        k: Expected input dimension (``K``).
++
++    Returns:
++        ``(G, M, N)`` float32.
++    """
++    G, M, K = x.shape
++    if K != k:
++        raise ValueError(f"x has {K} columns, packed weight expects {k}")
++    if M > MAX_M:
++        raise ValueError(f"binary_matmul handles at most {MAX_M} rows, got {M}")
++    Gw, N, KW = w_packed.shape
++    if Gw != G or KW != (K + 31) // 32:
++        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
++    (out,) = _kernel()(
++        inputs=[x, w_packed],
++        template=[("T", x.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW)],
++        grid=(32 * N, G, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(G, M, N)],
++        output_dtypes=[mx.float32],
++    )
++    return out
++
++
++# ---------------------------------------------------------------------------
++# Fused-scale GEMV pair for decode
++#
++# The plain GEMV above still needs elementwise passes for ``h * (v1*u2)``,
++# ``o * u1``, the branch sum and the bias -- ~5-6 launches per layer. These two
++# variants fold those into the kernels, leaving three launches per layer
++# (the input scale ``x * v2`` stays outside; fusing it into stage 1 repeats the
++# multiply for every latent row and is measurably slower):
++#   stage 1: h = x_scaled @ V^T * (v1*u2)              -> (G, M, S)
++#   stage 2: y = sum_g (h_g @ U_g^T) * u1_g + bias     -> (M, N)
++# ---------------------------------------------------------------------------
++
++_GEMV_OUT_SOURCE = r"""
++    const uint n = thread_position_in_grid.x / 32;
++    const uint lane = thread_position_in_grid.x % 32;
++    if (n >= N) {
++        return;
++    }
++
++    float total[M];
++    UNROLL for (int m = 0; m < M; ++m) {
++        total[m] = 0.0f;
++    }
++
++    UNROLL for (uint g = 0; g < G; ++g) {
++        const device uint* wrow = w + ((size_t)g * N + n) * KW;
++        const device T* xg = h + (size_t)g * M * K;
++
++        float acc[M];
++        UNROLL for (int m = 0; m < M; ++m) {
++            acc[m] = 0.0f;
++        }
++
++        uint wi = 0;
++        for (; (wi + 4) * 32 <= K; wi += 4) {
++            uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
++            float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
++            float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
++            float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
++            float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
++            uint k = wi * 32 + lane;
++            UNROLL for (int m = 0; m < M; ++m) {
++                const device T* xm = xg + (size_t)m * K + k;
++                acc[m] += s0 * float(xm[0]) + s1 * float(xm[32])
++                        + s2 * float(xm[64]) + s3 * float(xm[96]);
++            }
++        }
++        for (; wi < KW; ++wi) {
++            uint k = wi * 32 + lane;
++            if (k < K) {
++                float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
++                UNROLL for (int m = 0; m < M; ++m) {
++                    acc[m] += s * float(xg[(size_t)m * K + k]);
++                }
++            }
++        }
++
++        float wsc = float(wscale[(size_t)g * N + n]);
++        UNROLL for (int m = 0; m < M; ++m) {
++            total[m] += simd_sum(acc[m]) * wsc;
++        }
++    }
++
++    if (HASBIAS) {
++        float b = float(bias[n]);
++        UNROLL for (int m = 0; m < M; ++m) {
++            total[m] += b;
++        }
++    }
++    UNROLL for (int m = 0; m < M; ++m) {
++        if (lane == 0) {
++            out[(size_t)m * N + n] = total[m];
++        }
++    }
++"""
++
++_GEMV_W_SOURCE = r"""
++    const uint n = thread_position_in_grid.x / 32;
++    const uint lane = thread_position_in_grid.x % 32;
++    const uint g = thread_position_in_grid.y;
++    if (n >= N) {
++        return;
++    }
++
++    float acc[M];
++    for (int m = 0; m < M; ++m) {
++        acc[m] = 0.0f;
++    }
++
++    const device uint* wrow = w + ((size_t)g * N + n) * KW;
++    const device T* xg = x + (size_t)g * M * K;
++
++    uint wi = 0;
++    for (; (wi + 4) * 32 <= K; wi += 4) {
++        uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
++        float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
++        float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
++        uint k = wi * 32 + lane;
++        UNROLL for (int m = 0; m < M; ++m) {
++            const device T* xm = xg + (size_t)m * K + k;
++            acc[m] += s0 * float(xm[0]) + s1 * float(xm[32])
++                    + s2 * float(xm[64]) + s3 * float(xm[96]);
++        }
++    }
++    for (; wi < KW; ++wi) {
++        uint k = wi * 32 + lane;
++        if (k < K) {
++            float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
++            UNROLL for (int m = 0; m < M; ++m) {
++                acc[m] += s * float(xg[(size_t)m * K + k]);
++            }
++        }
++    }
++
++    float wsc = float(wscale[(size_t)g * N + n]);
++    UNROLL for (int m = 0; m < M; ++m) {
++        float r = simd_sum(acc[m]) * wsc;
++        if (lane == 0) {
++            out[((size_t)g * M + m) * N + n] = r;
++        }
++    }
++"""
++
++_GEMV_HEADER = """
++#define UNROLL _Pragma("clang loop unroll(full)")
++"""
++
++_GEMV_W_KERNEL = None
++_GEMV_OUT_KERNEL = None
++
++
++def _gemv_w_kernel():
++    global _GEMV_W_KERNEL
++    if _GEMV_W_KERNEL is None:
++        _GEMV_W_KERNEL = mx.fast.metal_kernel(
++            name="littlebit_gemv_wscale",
++            input_names=["x", "w", "wscale"],
++            output_names=["out"],
++            source=_GEMV_W_SOURCE,
++            header=_GEMV_HEADER,
++        )
++    return _GEMV_W_KERNEL
++
++
++def binary_matmul_wscale(
++    x: mx.array,
++    w_packed: mx.array,
++    k: int,
++    wscale: mx.array,
++) -> mx.array:
++    """``x @ S^T * wscale`` for decode, with ``x`` already input-scaled.
++
++    Args:
++        x: ``(G, M, K)`` activations (already multiplied by ``v2``).
++        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words.
++        wscale: ``(G, N)`` output scale (``v1*u2``).
++
++    Returns:
++        ``(G, M, N)`` float32.
++    """
++    G, M, K = x.shape
++    if K != k:
++        raise ValueError(f"x has {K} columns, packed weight expects {k}")
++    if M > MAX_M:
++        raise ValueError(f"binary_matmul_wscale handles at most {MAX_M} rows, got {M}")
++    G2, N, KW = w_packed.shape
++    if G2 != G or KW != (K + 31) // 32:
++        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
++    (out,) = _gemv_w_kernel()(
++        inputs=[x, w_packed, wscale],
++        template=[("T", x.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW), ("G", G)],
++        grid=(32 * N, G, 1),
++        threadgroup=(GEMV_THREADGROUP, 1, 1),
++        output_shapes=[(G, M, N)],
++        output_dtypes=[mx.float32],
++    )
++    return out
++
++
++def _gemv_out_kernel():
++    global _GEMV_OUT_KERNEL
++    if _GEMV_OUT_KERNEL is None:
++        _GEMV_OUT_KERNEL = mx.fast.metal_kernel(
++            name="littlebit_gemv_out",
++            input_names=["h", "w", "wscale", "bias"],
++            output_names=["out"],
++            source=_GEMV_OUT_SOURCE,
++            header=_GEMV_HEADER,
++        )
++    return _GEMV_OUT_KERNEL
++
++
++def binary_matmul_sum(
++    h: mx.array,
++    w_packed: mx.array,
++    k: int,
++    wscale: mx.array,
++    bias: mx.array | None = None,
++) -> mx.array:
++    """``sum_g (h_g @ S_g^T) * wscale_g + bias`` for decode.
++
++    Args:
++        h: ``(G, M, K)`` intermediate activations.
++        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words.
++        wscale: ``(G, N)`` per-branch output scale (``u1``).
++        bias: Optional ``(N,)`` bias.
++
++    Returns:
++        ``(M, N)`` float32.
++    """
++    G, M, K = h.shape
++    if K != k:
++        raise ValueError(f"h has {K} columns, packed weight expects {k}")
++    if M > MAX_M:
++        raise ValueError(f"binary_matmul_sum handles at most {MAX_M} rows, got {M}")
++    G2, N, KW = w_packed.shape
++    if G2 != G or KW != (K + 31) // 32:
++        raise ValueError(f"shape mismatch: h {h.shape}, w {w_packed.shape}")
++    has_bias = bias is not None
++    (out,) = _gemv_out_kernel()(
++        inputs=[h, w_packed, wscale, wscale if bias is None else bias],
++        template=[
++            ("T", h.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW), ("G", G),
++            ("HASBIAS", has_bias),
++        ],
++        grid=(32 * N, 1, 1),
++        threadgroup=(GEMV_THREADGROUP, 1, 1),
++        output_shapes=[(M, N)],
++        output_dtypes=[mx.float32],
++    )
++    return out
++
++
++# ---------------------------------------------------------------------------
++# Tiled, fused kernel for many rows (prefill)
++#
++# A 64x64 output tile per threadgroup, computed by 4 SIMD groups in a 2x2
++# layout as 4x4 fragments of 8x8. K advances BK columns per step; each packed
++# 32-bit word is unpacked once into threadgroup memory and reused across the
++# 64 tokens of the tile. Scales and the branch sum are fused in, so a layer is
++# two launches with no elementwise passes over fp32 intermediates.
++# ---------------------------------------------------------------------------
++
++TILED_BM, TILED_BN, TILED_BK = 64, 64, 32
++
++_TILED_HEADER = """
++#include <metal_simdgroup_matrix>
++#define UNROLL _Pragma("clang loop unroll(full)")
++"""
++
++_TILED_SOURCE = r"""
++    constexpr int BM = 64, BN = 64, BK = BKT;        // BK divides 32: a word spans 32/BK steps
++    constexpr int LDX = BK + 8;                      // Xs: [BM][BK], row-major; rows 16-byte aligned
++    constexpr int LDW = BN + 4;                      // Ws: [BK][BN], k-major (B frags, no transpose)
++    threadgroup T Xs[BM * LDX];
++    threadgroup T Ws[BK * LDW];
++    threadgroup float Os[4 * 64];                    // output staging, one 8x8 per SIMD group
++
++    const uint M = params[0];
++    const uint tid = thread_index_in_threadgroup;
++    const uint sg = simdgroup_index_in_threadgroup;  // 0..3
++    const uint sg_m = sg / 2, sg_n = sg % 2;
++    const uint n0 = threadgroup_position_in_grid.x * BN;
++    const uint m0 = threadgroup_position_in_grid.y * BM;
++    const uint gz = threadgroup_position_in_grid.z;
++    const uint g_begin = SUMG ? 0 : gz, g_end = SUMG ? G : gz + 1;
++
++    // weight-tile role: column n0 + wr, BK/2 bits of the current word slice
++    const uint wr = tid % BN, wh = tid / BN;          // wh in 0..1
++    constexpr uint WB = BK / 2;
++    const bool w_row_ok = (n0 + wr) < N;
++    // x-tile role (scalar path): 128/BK rows per pass, BK consecutive k per row
++    const uint xc = tid % BK, xr = tid / BK;
++    constexpr uint XR = 128 / BK;
++
++    simdgroup_matrix<float, 8, 8> acc[4][4];
++    UNROLL for (int i = 0; i < 4; ++i)
++        UNROLL for (int j = 0; j < 4; ++j)
++            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++
++    for (uint g = g_begin; g < g_end; ++g) {
++        auto xg = x + (XSHARED ? 0 : (size_t)g * M * K);   // auto: MLX may pass small inputs as constant
++        auto xs = xscale + (size_t)g * K;
++        auto wrow = w + ((size_t)g * N + n0 + wr) * KW;
++        const float wsc = w_row_ok ? float(wscale[(size_t)g * N + n0 + wr]) : 0.0f;
++
++        const uint steps = (K + BK - 1) / BK;
++        for (uint st = 0; st < steps; ++st) {
++            const uint k0 = st * BK;
++            const uint wi = k0 / 32, boff = k0 % 32;
++            if (VEC) {
++                // 16-byte vector loads: each thread copies VW consecutive elements of one row
++                constexpr uint VW = 16 / sizeof(T);
++                constexpr uint PER_ROW = BK / VW;
++                for (uint e = tid; e < BM * PER_ROW; e += 128) {
++                    uint r = e / PER_ROW, c = (e % PER_ROW) * VW;
++                    uint m = m0 + r;
++                    uint4 v = uint4(0);
++                    thread T* vt = (thread T*)&v;
++                    if (m < M && k0 + c + VW <= K) {
++                        v = *(const device uint4*)(&xg[(size_t)m * K + k0 + c]);
++                    } else if (m < M) {
++                        for (uint q = 0; q < VW; ++q)
++                            vt[q] = (k0 + c + q < K) ? xg[(size_t)m * K + k0 + c + q] : T(0);
++                    }
++                    if (HAS_XSCALE) {
++                        for (uint q = 0; q < VW; ++q)
++                            if (k0 + c + q < K) vt[q] = T(float(vt[q]) * float(xs[k0 + c + q]));
++                    }
++                    *(threadgroup uint4*)(&Xs[r * LDX + c]) = v;
++                }
++            } else {
++                const uint k = k0 + xc;
++                const float sk = (HAS_XSCALE && k < K) ? float(xs[k]) : 1.0f;
++                for (uint r = xr; r < BM; r += XR) {
++                    uint m = m0 + r;
++                    T v = (m < M && k < K) ? xg[(size_t)m * K + k] : T(0);
++                    Xs[r * LDX + xc] = HAS_XSCALE ? T(float(v) * sk) : v;
++                }
++            }
++            {
++                uint bits = w_row_ok ? wrow[wi] : 0u;
++                UNROLL for (uint b = 0; b < WB; ++b) {
++                    uint c = wh * WB + b;
++                    bool valid = w_row_ok && (k0 + c < K);
++                    // consecutive threads -> consecutive n: conflict-free stores
++                    Ws[c * LDW + wr] = valid ? T(((bits >> (boff + c)) & 1u) ? -wsc : wsc) : T(0);
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            UNROLL for (uint kk = 0; kk < BK; kk += 8) {
++                simdgroup_matrix<T, 8, 8> a[4], bm[4];
++                UNROLL for (int i = 0; i < 4; ++i)
++                    simdgroup_load(a[i], &Xs[(sg_m * 32 + i * 8) * LDX + kk], LDX);
++                UNROLL for (int j = 0; j < 4; ++j)
++                    simdgroup_load(bm[j], &Ws[kk * LDW + sg_n * 32 + j * 8], LDW);
++                UNROLL for (int i = 0; i < 4; ++i)
++                    UNROLL for (int j = 0; j < 4; ++j)
++                        simdgroup_multiply_accumulate(acc[i][j], a[i], bm[j], acc[i][j]);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    // Epilogue: stage each fragment in fp32, convert to OT, bounds-checked writes.
++    device OT* og = out + (SUMG ? 0 : (size_t)gz * M * N);
++    threadgroup float* stage = &Os[sg * 64];
++    const uint lane = thread_index_in_simdgroup;
++    UNROLL for (int i = 0; i < 4; ++i) {
++        UNROLL for (int j = 0; j < 4; ++j) {
++            uint mr = m0 + sg_m * 32 + i * 8, nc = n0 + sg_n * 32 + j * 8;
++            simdgroup_store(acc[i][j], stage, 8);
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++            UNROLL for (uint e = lane; e < 64; e += 32) {
++                uint rr = mr + e / 8, cc = nc + e % 8;
++                if (rr < M && cc < N) og[(size_t)rr * N + cc] = OT(stage[e]);
++            }
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++"""
++
++_TILED_KERNEL = None
++
++
++def _tiled_kernel():
++    global _TILED_KERNEL
++    if _TILED_KERNEL is None:
++        _TILED_KERNEL = mx.fast.metal_kernel(
++            name="littlebit_binary_gemm_tiled",
++            input_names=["x", "w", "xscale", "wscale", "params"],
++            output_names=["out"],
++            source=_TILED_SOURCE,
++            header=_TILED_HEADER,
++        )
++    return _TILED_KERNEL
++
++
++def binary_matmul_tiled(
++    x: mx.array,
++    w_packed: mx.array,
++    k: int,
++    xscale: mx.array | None = None,
++    wscale: mx.array | None = None,
++    sum_branches: bool = False,
++    out_dtype=mx.float32,
++    bk: int = TILED_BK,
++) -> mx.array:
++    """Fused binary GEMM for any number of rows.
++
++    Args:
++        x: ``(G, M, K)``, or ``(M, K)`` shared by all branches.
++        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words, bit 1 -> -1.
++        xscale: ``(G, K)`` multiplier for ``x[..., k]`` (``v2``), or ``None``.
++        wscale: ``(G, N)`` multiplier for output column ``n``, or ``None``.
++        sum_branches: Sum the ``G`` branches in the kernel and return
++            ``(M, N)`` instead of ``(G, M, N)``.
++        out_dtype: Output dtype.
++
++    Returns:
++        ``out[g, m, n] = wscale[g, n] * sum_k x[g, m, k] * xscale[g, k] * S[g, n, k]``
++        with shape ``(M, N)`` when ``sum_branches`` else ``(G, M, N)``.
++    """
++    shared = x.ndim == 2
++    M, K = x.shape[-2:]
++    if K != k:
++        raise ValueError(f"x has {K} columns, packed weight expects {k}")
++    G, N, KW = w_packed.shape
++    if KW != (K + 31) // 32 or (not shared and x.shape[0] != G):
++        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
++    has_xscale = xscale is not None
++    if xscale is None:
++        xscale = mx.zeros((G, 1), dtype=x.dtype)  # unused placeholder
++    if wscale is None:
++        wscale = mx.ones((G, N), dtype=mx.float32)
++    tn = (N + TILED_BN - 1) // TILED_BN
++    tm = (M + TILED_BM - 1) // TILED_BM
++    (out,) = _tiled_kernel()(
++        # M is a runtime input so varying prompt lengths reuse one compiled kernel.
++        inputs=[x, w_packed, xscale.astype(x.dtype), wscale, mx.array([M], dtype=mx.uint32)],
++        template=[
++            ("T", x.dtype), ("OT", out_dtype), ("N", N), ("K", K), ("KW", KW), ("G", G), ("BKT", bk),
++            # vector loads need every row start 16-byte aligned
++            ("VEC", (K * x.dtype.size) % 16 == 0 and (bk * x.dtype.size) % 16 == 0),
++            ("XSHARED", shared), ("SUMG", sum_branches), ("HAS_XSCALE", has_xscale),
++        ],
++        grid=(tn * 128, tm, 1 if sum_branches else G),
++        threadgroup=(128, 1, 1),
++        output_shapes=[(M, N) if sum_branches else (G, M, N)],
++        output_dtypes=[out_dtype],
++    )
++    return out
++
++
++__all__ = [
++    "MAX_M",
++    "binary_matmul",
++    "binary_matmul_tiled",
++    "binary_matmul_wscale",
++    "binary_matmul_sum",
++]
+diff --git a/python/mlx/nn/layers/littlebit_impl/layer.py b/python/mlx/nn/layers/littlebit_impl/layer.py
+new file mode 100644
+index 0000000..64a6f59
+--- /dev/null
++++ b/python/mlx/nn/layers/littlebit_impl/layer.py
+@@ -0,0 +1,375 @@
++"""LittleBit inference layers and factor folding for MLX.
++
++A LittleBit linear layer replaces a dense weight ``W`` with two binarized
++low-rank latent factors and four per-channel scale vectors::
++
++    W ~= diag(u1) U diag(u2 * v1) V diag(v2)
++
++where ``U`` and ``V`` are ``{-1, +1}`` matrices and ``u1, u2, v1, v2`` are
++row/column scales.  An optional residual pair ``(U_R, V_R, ...)`` captures the
++approximation error.
++
++Two execution modes are provided:
++
++* :class:`LittleBitLinear` folds the scales into the binary factors at load
++  time, turning the layer into two dense matmuls::
++
++      y = (x @ W_in.T) @ W_out.T + bias
++
++  with ``W_in = diag(v1) V diag(v2)`` and ``W_out = diag(u1) U diag(u2)``.
++  The residual pair is stacked along the hidden dimension, so the two matmuls
++  compute ``main + residual`` in one shot.
++
++* :class:`LittleBitPackedLinear` keeps the factors bit-packed and evaluates
++  them directly with Metal kernels (see :mod:`mlx_littlebit.kernels`).  A
++  layer is stored as ``G`` branches (1, or 2 with a residual pair), with
++  ``V_packed``/``U_packed`` in ``uint32`` and the fused scales ``v2``,
++  ``v1*u2`` and ``u1``.  Small batches (decode) use a fully parallel
++  SIMD-group GEMV; larger batches (prefill) use a tiled ``simdgroup_matrix``
++  GEMM that unpacks each weight word once per 64-token tile.
++"""
++
++import math
++from typing import Optional, Sequence
++
++import mlx.core as mx
++from mlx.nn.layers.base import Module
++
++from .binary import as_uint32
++from .kernels import MAX_M, binary_matmul as _binary_matmul
++from .kernels import (
++    binary_matmul_sum,
++    binary_matmul_tiled,
++    binary_matmul_wscale,
++)
++
++_F32 = mx.float32
++_FP16_SAFE_MAX = 1e4
++
++
++def _binarize(x: mx.array) -> mx.array:
++    """Map ``x`` to ``{-1, +1}`` with ``0 -> +1`` (reference ``_binarize``)."""
++    return mx.where(x < 0, mx.array(-1.0, dtype=x.dtype), mx.array(1.0, dtype=x.dtype))
++
++
++def _balance_fp16_scales(
++    W_in: mx.array, W_out: mx.array
++) -> tuple[mx.array, mx.array, mx.Dtype]:
++    """Balance ``W_in`` and ``W_out`` by powers of two for fp16 safety.
++
++    Returns ``(W_in, W_out, target_dtype)``. If either matrix still exceeds
++    safe fp16 magnitude after power-of-two balancing, falls back to ``bfloat16``.
++    """
++    max_in = float(mx.max(mx.abs(W_in)))
++    max_out = float(mx.max(mx.abs(W_out)))
++    if max_in > 0.0 and max_out > 0.0:
++        # Shift by a power of two so max_in and max_out are close in magnitude
++        # while keeping the product W_out @ W_in exact.
++        ratio_log2 = 0.5 * (math.log2(max_in) - math.log2(max_out))
++        shift = round(ratio_log2)
++        if shift != 0:
++            scale = math.ldexp(1.0, shift)
++            W_in = W_in / scale
++            W_out = W_out * scale
++            max_in = float(mx.max(mx.abs(W_in)))
++            max_out = float(mx.max(mx.abs(W_out)))
++
++    if max(max_in, max_out) > _FP16_SAFE_MAX:
++        return W_in, W_out, mx.bfloat16
++    return W_in, W_out, mx.float16
++
++
++def fold_factors(
++    U: mx.array,
++    V: mx.array,
++    u1: mx.array,
++    u2: mx.array,
++    v1: mx.array,
++    v2: mx.array,
++    dtype: Optional[mx.Dtype] = None,
++    safe_fp16: bool = True,
++) -> tuple[mx.array, mx.array]:
++    """Fold one LittleBit factor pair into ``(W_in, W_out)``.
++
++    Args:
++        U: ``(out_features, split_dim)`` factor (binary or float; signed on use).
++        V: ``(split_dim, in_features)`` factor.
++        u1: ``(1, out_features)`` or ``(out_features,)`` output scale.
++        u2: ``(1, split_dim)`` hidden scale for ``U``.
++        v1: ``(1, split_dim)`` hidden scale for ``V``.
++        v2: ``(1, in_features)`` input scale.
++        dtype: Optional output dtype (the reference casts the folded factors to
++            the factor dtype, typically bfloat16).
++        safe_fp16: When ``dtype == mx.float16``, apply power-of-two scale
++            balancing and fall back to ``bfloat16`` if values risk overflow.
++
++    Returns:
++        ``(W_in, W_out)`` with shapes ``(split_dim, in_features)`` and
++        ``(out_features, split_dim)``.
++    """
++    Uf = U.astype(_F32)
++    Vf = V.astype(_F32)
++    Uq = _binarize(Uf)
++    Vq = _binarize(Vf)
++
++    v1 = v1.astype(_F32).reshape(-1, 1)
++    v2 = v2.astype(_F32).reshape(1, -1)
++    u1 = u1.astype(_F32).reshape(-1, 1)
++    u2 = u2.astype(_F32).reshape(1, -1)
++
++    W_in = v1 * Vq * v2
++    W_out = u1 * Uq * u2
++
++    if dtype is not None:
++        target_dtype = dtype
++        if dtype == mx.float16 and safe_fp16:
++            W_in, W_out, target_dtype = _balance_fp16_scales(W_in, W_out)
++        W_in = W_in.astype(target_dtype)
++        W_out = W_out.astype(target_dtype)
++    return W_in, W_out
++
++
++def fold_littlebit(
++    factors: dict,
++    residual: bool = False,
++    dtype: Optional[mx.Dtype] = None,
++    safe_fp16: bool = True,
++) -> tuple[mx.array, mx.array]:
++    """Fold a LittleBit layer (optionally with a residual pair) into two matmuls.
++
++    ``factors`` must contain ``U, V, u1, u2, v1, v2`` and, when ``residual`` is
++    true, ``U_R, V_R, u1_R, u2_R, v1_R, v2_R``.
++    """
++    W_in, W_out = fold_factors(
++        factors["U"], factors["V"],
++        factors["u1"], factors["u2"], factors["v1"], factors["v2"],
++        dtype=dtype,
++        safe_fp16=safe_fp16,
++    )
++    if residual:
++        W_in_r, W_out_r = fold_factors(
++            factors["U_R"], factors["V_R"],
++            factors["u1_R"], factors["u2_R"], factors["v1_R"], factors["v2_R"],
++            dtype=dtype,
++            safe_fp16=safe_fp16,
++        )
++        if W_in.dtype != W_in_r.dtype:
++            # If one pair fell back to bfloat16 for fp16 safety, match both.
++            W_in = W_in.astype(mx.bfloat16)
++            W_out = W_out.astype(mx.bfloat16)
++            W_in_r = W_in_r.astype(mx.bfloat16)
++            W_out_r = W_out_r.astype(mx.bfloat16)
++        W_in = mx.concatenate([W_in, W_in_r], axis=0)
++        W_out = mx.concatenate([W_out, W_out_r], axis=1)
++    return W_in, W_out
++
++
++class LittleBitLinear(Module):
++    """Inference-time LittleBit linear layer (folded two-matmul form).
++
++    The layer stores the folded ``W_in`` ``(hidden_dims, input_dims)`` and
++    ``W_out`` ``(output_dims, hidden_dims)`` matrices.  ``hidden_dims`` is
++    ``split_dim`` or ``2 * split_dim`` when a residual pair is folded in.
++
++    Args:
++        input_dims: Number of input features.
++        output_dims: Number of output features.
++        hidden_dims: Hidden (folded) dimension, ``split_dim`` or
++            ``2 * split_dim``.
++        bias: Whether the layer has a bias.
++    """
++
++    def __init__(
++        self,
++        input_dims: int,
++        output_dims: int,
++        hidden_dims: int,
++        bias: bool = True,
++    ) -> None:
++        super().__init__()
++        self.input_dims = input_dims
++        self.output_dims = output_dims
++        self.hidden_dims = hidden_dims
++        self.W_in = mx.zeros((hidden_dims, input_dims))
++        self.W_out = mx.zeros((output_dims, hidden_dims))
++        if bias:
++            self.bias = mx.zeros((output_dims,))
++
++    def __call__(self, x: mx.array) -> mx.array:
++        y = x @ self["W_in"].T
++        y = y @ self["W_out"].T
++        if "bias" in self:
++            y = y + self["bias"]
++        return y
++
++    def _extra_repr(self) -> str:
++        has_bias = "bias" in self
++        return (
++            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
++            f"hidden_dims={self.hidden_dims}, bias={has_bias}"
++        )
++
++
++# ---------------------------------------------------------------------------
++# Packed path: Metal kernels that multiply directly against the packed bits
++# ---------------------------------------------------------------------------
++def binary_matmul(x: mx.array, packed: mx.array, out_dims: int) -> mx.array:
++    """``x @ W^T`` where ``W`` is a ``{-1,+1}`` matrix stored bit-packed.
++
++    Single-branch convenience wrapper around the kernels in
++    :mod:`mlx_littlebit.kernels`.
++
++    Args:
++        x: ``(..., in_features)`` activations.
++        packed: ``int32``/``uint32`` array ``(out_dims, ceil(in_features/32))``.
++        out_dims: Number of output rows.
++
++    Returns:
++        ``(..., out_dims)`` array with ``x``'s dtype.
++    """
++    in_dims = x.shape[-1]
++    lead = x.shape[:-1]
++    x2 = x.reshape(-1, in_dims)
++    w = as_uint32(packed)[None]
++    if x2.shape[0] <= MAX_M:
++        out = _binary_matmul(x2[None], w, in_dims)[0]
++    else:
++        out = binary_matmul_tiled(x2, w, in_dims, sum_branches=True)
++    return out.reshape(*lead, out_dims).astype(x.dtype)
++
++
++class LittleBitPackedLinear(Module):
++    """LittleBit linear layer that keeps the binary factors bit-packed.
++
++    Instead of folding the factors into dense matrices, this layer stores the
++    packed ``uint32`` bits (32x smaller than bf16) and evaluates
++
++        y = u1 * ( ( (x * v2) @ Vᵀ) * (v1 · u2) @ Uᵀ )
++
++    directly on the packed weights.  The main and optional residual pairs are
++    stacked along a leading branch axis ``G``, so the residual is summed in
++    the same kernel.  Memory stays close to the checkpoint size (~3 GB for an
++    8B model at 0.55 bpw).
++
++    Args:
++        input_dims: Number of input features.
++        output_dims: Number of output features.
++        split_dim: Latent (split) dimension of the factors.
++        residual: Whether a residual factor pair is present.
++        dtype: dtype of activations / ``v2`` / outputs.
++        bias: Whether the layer has a bias.
++    """
++
++    def __init__(
++        self,
++        input_dims: int,
++        output_dims: int,
++        split_dim: int,
++        residual: bool = False,
++        dtype=mx.bfloat16,
++        bias: bool = True,
++    ) -> None:
++        super().__init__()
++        self.input_dims = input_dims
++        self.output_dims = output_dims
++        self.split_dim = split_dim
++        self.branches = 2 if residual else 1
++        self.dtype = dtype
++
++        G = self.branches
++        words_in = (input_dims + 31) // 32
++        words_split = (split_dim + 31) // 32
++        # (G, split, words_in) and (G, out, words_split) packed sign matrices.
++        self.V_packed = mx.zeros((G, split_dim, words_in), dtype=mx.uint32)
++        self.U_packed = mx.zeros((G, output_dims, words_split), dtype=mx.uint32)
++        # Scales: input scale (activations), fused hidden scale, output scale.
++        self.v2 = mx.zeros((G, input_dims), dtype=dtype)
++        self.v1u2 = mx.zeros((G, split_dim), dtype=mx.float32)
++        self.u1 = mx.zeros((G, output_dims), dtype=mx.float32)
++        if bias:
++            self.bias = mx.zeros((output_dims,), dtype=dtype)
++
++    @property
++    def residual(self) -> bool:
++        return self.branches == 2
++
++    def __call__(self, x: mx.array) -> mx.array:
++        lead = x.shape[:-1]
++        x2 = x.reshape(-1, self.input_dims)
++        M = x2.shape[0]
++        xt = x2.astype(self.dtype)
++
++        if M <= MAX_M:
++            # Decode: two fully parallel SIMD-group GEMVs. Input/output scales,
++            # the branch sum and the bias all live inside the kernels, so a
++            # layer is exactly two launches instead of ~six.
++            # Apply the input scale once, outside the GEMV: fusing it into
++            # stage 1 repeats the multiply for every latent row and is ~30%
++            # slower on the 8B checkpoint.
++            xs = xt[None] * self.v2[:, None, :]  # (G, M, in)
++            h = binary_matmul_wscale(
++                xs, self.V_packed, self.input_dims, self.v1u2
++            )  # (G, M, s)
++            y = binary_matmul_sum(
++                h, self.U_packed, self.split_dim, self.u1,
++                bias=self.bias if "bias" in self else None,
++            )  # (M, out)
++            y = y.astype(x.dtype)
++            return y.reshape(*lead, self.output_dims)
++
++        else:
++            # Prefill: tiled simdgroup GEMM, scales and branch sum fused in.
++            h_dtype = mx.bfloat16 if self.dtype == mx.bfloat16 else mx.float32
++            h = binary_matmul_tiled(
++                xt, self.V_packed, self.input_dims,
++                xscale=self.v2, wscale=self.v1u2, out_dtype=h_dtype,
++            )  # (G, M, s)
++            y = binary_matmul_tiled(
++                h, self.U_packed, self.split_dim,
++                wscale=self.u1, sum_branches=True, out_dtype=self.dtype,
++            )  # (M, out)
++
++        y = y.astype(x.dtype)
++        if "bias" in self:
++            y = y + self.bias.astype(x.dtype)
++        return y.reshape(*lead, self.output_dims)
++
++    def _extra_repr(self) -> str:
++        has_bias = "bias" in self
++        return (
++            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
++            f"split_dim={self.split_dim}, residual={self.residual}, "
++            f"bias={has_bias}"
++        )
++
++
++class FusedLittleBitPackedLinear(Module):
++    """Concatenates multiple :class:`LittleBitPackedLinear` projections.
++
++    Used when an mlx-lm model expects a single fused linear (e.g. Phi-3
++    ``qkv_proj`` or ``gate_up_proj``) while the LittleBit checkpoint stores
++    separate projections.
++    """
++
++    def __init__(self, layers: Sequence[LittleBitPackedLinear]) -> None:
++        super().__init__()
++        self.layers = list(layers)
++        self.input_dims = self.layers[0].input_dims
++        self.output_dims = sum(l.output_dims for l in self.layers)
++
++    def __call__(self, x: mx.array) -> mx.array:
++        return mx.concatenate([layer(x) for layer in self.layers], axis=-1)
++
++    def _extra_repr(self) -> str:
++        dims = [l.output_dims for l in self.layers]
++        return f"input_dims={self.input_dims}, output_dims={dims}"
++
++
++__all__ = [
++    "LittleBitLinear",
++    "LittleBitPackedLinear",
++    "FusedLittleBitPackedLinear",
++    "binary_matmul",
++    "fold_factors",
++    "fold_littlebit",
++]
