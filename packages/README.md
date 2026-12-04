@@ -58,8 +58,15 @@ MLX_LITTLEBIT_HEAD_BITS=8 mlx_lm.generate --model ... # near-lossless speed-up
   `--no-deps` in that case. If you prefer dependency transparency, change the
   `name` fields in the two `pyproject.toml` files to `mlx` / `mlx-lm` and
   rebuild.
-- `mlx-metal` must remain installed: it provides the dylibs and the Metal
-  library that `mlx.core` loads from `mlx/lib/`.
+- `mlx-metal` is declared as a dependency of both distributions (Darwin only):
+  it provides `mlx/lib/libmlx.dylib` and `mlx/lib/mlx.metallib`, which
+  `mlx.core` loads from `mlx/lib/`. In a normal `pip install` it is pulled into
+  the same environment automatically. If it is *also* visible from another
+  layer (for example a venv created with `--system-site-packages`), pip may
+  consider the requirement already satisfied and skip it — the dylibs then
+  live outside the venv's `mlx/` and `import mlx.core` fails with
+  `Library not loaded: @rpath/libmlx.dylib`. Fix by installing it into the venv
+  explicitly: `pip install --force-reinstall --no-deps mlx-metal==0.32.4`.
 - The bundled `core.so` matches the Python ABI used at build time.
 - Upstream MLX/mlx-lm are MIT; LittleBit layer/kernel code is derived from
   `littlebit_mlx` (CC BY-NC 4.0). `NOTICE-littlebit.md` is included in both

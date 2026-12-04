@@ -12,6 +12,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "mlx-littlebit>=0.32.4",
+    "mlx-metal==0.32.4; platform_system == 'Darwin'",
     "numpy",
     "transformers>=5.7.0",
     "sentencepiece",
