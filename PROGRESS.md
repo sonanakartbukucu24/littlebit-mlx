@@ -134,6 +134,24 @@ Tüm öncelikli yapılacaklar uygulandı:
 12. **Varsayılan mod packed (v0.5):** `_default_fold` artık `fold=False` döndürüyor; 8B varsayılan çalıştırma 9.91 GB yerine **2.98 GB** yüklüyor ve ~36.5 tok/s decode veriyor. Folded dense mod `fold=True` veya `MLX_LITTLEBIT_PACKED=0` ile opt-in. `benchmark --mode auto` da yeni varsayılana uyuyor.
 13. **Opsiyonel head quantization (`loading.py`):** LittleBit embedding/lm_head'i 16-bit bırakıyor; 8B'de 2.5 GB'ı bunlar oluşturuyor. `head_bits=8` (≈kayıpsız, +~30% decode) veya `head_bits=4` (+~50% decode, PPL +2.3%) ile `nn.Embedding`/`lm_head` mlx-lm group quantization'a çevriliyor. `MLX_LITTLEBIT_HEAD_BITS` env ve `--head-bits` CLI.
 
+## MLX / mlx-lm kaynak entegrasyonu (2026-12-04)
+
+- `integration/patches/` — `mlx v0.32.4` ve `mlx-lm v0.32.0` için patch'ler;
+  `integration/apply.sh` ile klonlayıp uygulanır.
+- **MLX:** `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear` /
+  `FusedLittleBitPackedLinear` kaynak ağacından export edilir. Python
+  seviyesinde (`mx.fast.metal_kernel`), C++ yeniden derlemesi gerekmez;
+  `PYTHONPATH=<mlx-src>/python` ile kurulu `mlx.core` ile birlikte çalışır.
+- **mlx-lm:** `mlx_lm.utils.load_model` LittleBit checkpoint'lerini tespit
+  edip `mlx_lm/littlebit/` yükleyicisine devreder. `mlx_lm.generate --model
+  <checkpoint>` monkeypatch/.pth/env olmadan çalışır. Gömülü testler:
+  31 passed, 1 skipped (gerçek model yoksa).
+- Seçenek önceliği: argüman > env > `littlebit_config.json`/`config.json` >
+  varsayılan (`fold=false/packed`, `head_bits` kapalı).
+- **Yapılmayan:** Gerçek C++ `littlebit` quantizasyon modu (mode enum, yeni
+  primitif, ops/bindings, Metal+CPU backend, metallib derleme) ~2–6 haftalık
+  yüksek riskli iş; bu yüzden Python seviyesinde bırakıldı.
+
 ## Denenip reddedilen optimizasyonlar (2026-12-04)
 
 Aşağıdakiler implement edilip gerçek 8B checkpoint'te ölçüldü; kazanç
