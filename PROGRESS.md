@@ -148,6 +148,15 @@ Tüm öncelikli yapılacaklar uygulandı:
   31 passed, 1 skipped (gerçek model yoksa).
 - Seçenek önceliği: argüman > env > `littlebit_config.json`/`config.json` >
   varsayılan (`fold=false/packed`, `head_bits` kapalı).
+- **Drop-in paketler:** `packages/` altında iki dağıtım üretilir:
+  `mlx-littlebit` (`mlx` importunu sağlar; Python katmanları + mevcut
+  `core.so`, `mlx-metal`'a bağımlı) ve `mlx-littlebit-lm` (`mlx_lm` importu +
+  tüm CLI'lar). `packages/build_wheels.sh` ile wheel üretilir. Temiz bir
+  venv'de test edildi: `import mlx`, `import mlx_lm`,
+  `nn.LittleBitPackedLinear` ve `mlx_lm.generate` çalışıyor.
+  Not: dağıtım adları import adlarından farklı olduğu için başka paketlerin
+  `mlx`/`mlx-lm` gereksinimleri pip tarafından karşılanmış sayılmaz; gerekirse
+  `--no-deps` veya pyproject'te adları `mlx`/`mlx-lm` yapıp yeniden derleyin.
 - **Yapılmayan:** Gerçek C++ `littlebit` quantizasyon modu (mode enum, yeni
   primitif, ops/bindings, Metal+CPU backend, metallib derleme) ~2–6 haftalık
   yüksek riskli iş; bu yüzden Python seviyesinde bırakıldı.
