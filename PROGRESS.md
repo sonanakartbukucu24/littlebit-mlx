@@ -131,6 +131,36 @@ Tüm öncelikli yapılacaklar uygulandı:
 11. **Decode GEMV'de ölçek/bias/branch füzyonu (`mlx_littlebit/kernels.py`):** `v1·u2` çıkış ölçeği stage 1 epiloğunda, `u1` + main/residual toplamı + bias stage 2'de hesaplanıyor; katman başına ~6 launch 3'e indi. Input ölçeği `x·v2` bilerek dışarıda bırakıldı: stage 1'e gömmek her latent satır için çarpımı tekrarladığından 8B'de ~%30 daha yavaştı (42 → 55 tok/s farkı).
 12. **Opsiyonel head quantization (`loading.py`):** LittleBit embedding/lm_head'i 16-bit bırakıyor; 8B'de 2.5 GB'ı bunlar oluşturuyor. `head_bits=8` (≈kayıpsız, +~30% decode) veya `head_bits=4` (+~50% decode, PPL +2.3%) ile `nn.Embedding`/`lm_head` mlx-lm group quantization'a çevriliyor. `MLX_LITTLEBIT_HEAD_BITS` env ve `--head-bits` CLI.
 
+## Denenip reddedilen optimizasyonlar (2026-12-04)
+
+Aşağıdakiler implement edilip gerçek 8B checkpoint'te ölçüldü; kazanç
+sağlamadıkları için koda alınmadı:
+
+1. **q/k/v ve gate/up projeksiyon füzyonu.** Ortak `x` alan projeksiyonlar
+   için `MultiProjectionPackedLinear` + projeksiyon başına satır/segment
+   indeksli GEMV'ler yazıldı; katman başına LittleBit launch sayısı 21 → 12'ye
+   indi. Sonuç: decode **54.0 vs 55.3 tok/s**, prefill 206 vs 222 tok/s, load
+   1.9 vs 0.6 s. Neden: decode darboğazı kernel launch sayısı değil; mevcut
+   projeksiyon kernel'leri GPU'yu zaten dolduruyor. (Stage 2'de 4-kelimeli
+   unroll olmadan 34 tok/s'ye düşüyordu; unroll sonrası ancak eşitlendi.)
+2. **Warp başına çoklu çıktı satırı (R-row GEMV).** R = 1/2/4/8 denendi;
+   bellek gecikmesini gizleme açısından fark yok (R=1 en iyi).
+3. **Input ölçeğini stage 1'e gömmek.** Tek launch kazandırıyor ama her latent
+   satır için çarpımı tekrarlıyor: 42 vs 55 tok/s. Dışarıda bırakıldı.
+
+Head-bit trade-off'u (aynı README korpusu, 3222 token; packed taban 126.19):
+
+| head_bits | Decode tok/s | RAM | PPL | PPL farkı |
+|---:|---:|---:|---:|---:|
+| yok (16-bit) | 36.5 | 2.98 GB | 126.19 | — |
+| 8 | 47.5 | 1.81 GB | 126.29 | +0.08% |
+| 4 | 54.9 | 1.19 GB | 129.20 | +2.4% |
+| 3 | 56.9 | 1.03 GB | 137.12 | +8.7% |
+| 2 | 60.5 | 0.88 GB | 210.78 | +67% |
+
+Öneri: kalite öncelikli `head_bits=8`, hız öncelikli `head_bits=4`;
+2–3 bit kaliteyi belirgin bozuyor.
+
 ## Yeniden üretim notları
 
 - Model indirme:
