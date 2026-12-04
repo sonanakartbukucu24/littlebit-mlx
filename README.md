@@ -110,17 +110,31 @@ from mlx_littlebit import load_littlebit_model
 model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=False)
 ```
 
-| 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) |
-|---|---:|---:|
-| Resident memory | 9.91 GB | **2.98 GB** |
-| Load time | 5.1 s | **1.9 s** |
-| Decode speed | ~9–10 tok/s | **~30–33 tok/s** |
-| Prefill speed (~1.1k tokens) | 416 tok/s | **380 tok/s** |
-| Perplexity (138-token passage) | 13.510 | 13.549 |
+| 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) | Packed + 8-bit head | Packed + 4-bit head |
+|---|---:|---:|---:|---:|
+| Resident memory | 9.91 GB | 2.98 GB | **1.81 GB** | **1.19 GB** |
+| Load time | 5.1 s | 1.9 s | **0.6 s** | **0.6 s** |
+| Decode speed | ~9–10 tok/s | ~36.5 tok/s | **~47.5 tok/s** | **~55 tok/s** |
+| Prefill speed (~1.1k tokens) | 416 tok/s | 380 tok/s | ~383 tok/s | ~383 tok/s |
+| Perplexity (README, 2847 tokens) | 156.32 | 156.41 | 156.39 | 159.96 |
 
-Packed decode is ~3× faster because each step reads ~3 GB of weights instead
-of ~10 GB. Prefill is within ~10% of the folded bf16 path while using a third
-of the memory.
+Packed decode is ~3.5× faster than folded because each step reads ~3 GB of
+weights instead of ~10 GB. LittleBit leaves the token embeddings and `lm_head`
+dense, and on Qwen3-8B's 152k vocabulary they are **~2.5 GB of the 2.98 GB**.
+Quantizing them with mlx-lm's group quantization (opt-in) removes most of the
+remaining decode bandwidth:
+
+```bash
+# 8-bit head: near-lossless (+0.05% PPL here), ~+30% decode over packed
+MLX_LITTLEBIT_HEAD_BITS=8 python -m mlx_littlebit.benchmark models/qwen3-8b-littlebit --mode packed
+
+# 4-bit head: fastest, ~+2.3% PPL
+python -m mlx_littlebit.benchmark models/qwen3-8b-littlebit --mode packed --head-bits 4
+```
+
+Same via the loader: `load_littlebit_model(path, fold=False, head_bits=8)`.
+Prefill stays within ~10% of the folded bf16 path while using a third of the
+memory.
 
 ## Benchmark & perplexity CLIs
 
@@ -165,8 +179,10 @@ python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 | Perplexity on a 138-token passage | **13.51** (random ≈ vocab size, 151936) |
 | Raw completion | fluent English |
 
-Packed mode runs at 2.98 GB / ~30–33 tok/s decode with essentially the same
+Packed mode runs at 2.98 GB / ~36.5 tok/s decode with essentially the same
 perplexity (13.55, a 0.3% difference from bf16 rounding in the tiled GEMM).
+With 8-bit head quantization it reaches ~47.5 tok/s at 1.81 GB; with 4-bit
+heads ~55 tok/s at 1.19 GB (README-corpus PPL 156.32 → 159.96, +2.3%).
 
 The checkpoint is an early 0.5-epoch distillation (model card: WikiText-2 PPL
 24.48, ARC-Easy 44.4 vs 83.5 for the FP base), so its factual accuracy is
@@ -206,9 +222,8 @@ e.g. **Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3**. The legacy unpacked format
 * **Kernel scope**: decode uses a per-output-row SIMD-group GEMV (fully
   parallel over the output dimension); prefill uses a 64×64 tiled
   `simdgroup_matrix` GEMM that reuses each unpacked weight word across 64
-  tokens. This port has no CUDA-style persistent or fused-across-layers
-  kernel, but the packed path is now close to the folded bf16 prefill and ~3×
-  faster at decode.
+  tokens. On the 8B checkpoint the packed path is close to folded bf16 at
+  prefill and ~3.5× faster at decode (up to ~5.5× with a 4-bit head).
 * **dtype**: checkpoints written by the LittleBit trainer are `bfloat16`
   (`main.py` converts non‑packed float32 tensors to bf16), and bf16 folding is
   numerically safe. If you fold a `float16` checkpoint, the reference disables

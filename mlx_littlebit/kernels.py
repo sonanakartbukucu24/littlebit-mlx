@@ -19,11 +19,16 @@ The tiled-GEMM design follows the ``littlebit_mlx`` port
 turn derives from Samsung Labs' LittleBit (CC BY-NC 4.0).
 """
 
+import os
+
 import mlx.core as mx
 
 # Largest row count handled by the GEMV kernel; above it the tiled GEMM is
 # faster (it reuses unpacked weights across tokens).
 MAX_M = 8
+
+# Threads per threadgroup for the decode GEMV pair (8 output rows per 256).
+GEMV_THREADGROUP = int(os.environ.get("MLX_LITTLEBIT_GEMV_TG", "256"))
 
 _SOURCE = r"""
     const uint n = thread_position_in_grid.x / 32;
@@ -114,6 +119,241 @@ def binary_matmul(x: mx.array, w_packed: mx.array, k: int) -> mx.array:
         grid=(32 * N, G, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(G, M, N)],
+        output_dtypes=[mx.float32],
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Fused-scale GEMV pair for decode
+#
+# The plain GEMV above still needs elementwise passes for ``h * (v1*u2)``,
+# ``o * u1``, the branch sum and the bias -- ~5-6 launches per layer. These two
+# variants fold those into the kernels, leaving three launches per layer
+# (the input scale ``x * v2`` stays outside; fusing it into stage 1 repeats the
+# multiply for every latent row and is measurably slower):
+#   stage 1: h = x_scaled @ V^T * (v1*u2)              -> (G, M, S)
+#   stage 2: y = sum_g (h_g @ U_g^T) * u1_g + bias     -> (M, N)
+# ---------------------------------------------------------------------------
+
+_GEMV_OUT_SOURCE = r"""
+    const uint n = thread_position_in_grid.x / 32;
+    const uint lane = thread_position_in_grid.x % 32;
+    if (n >= N) {
+        return;
+    }
+
+    float total[M];
+    UNROLL for (int m = 0; m < M; ++m) {
+        total[m] = 0.0f;
+    }
+
+    UNROLL for (uint g = 0; g < G; ++g) {
+        const device uint* wrow = w + ((size_t)g * N + n) * KW;
+        const device T* xg = h + (size_t)g * M * K;
+
+        float acc[M];
+        UNROLL for (int m = 0; m < M; ++m) {
+            acc[m] = 0.0f;
+        }
+
+        uint wi = 0;
+        for (; (wi + 4) * 32 <= K; wi += 4) {
+            uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
+            float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
+            uint k = wi * 32 + lane;
+            UNROLL for (int m = 0; m < M; ++m) {
+                const device T* xm = xg + (size_t)m * K + k;
+                acc[m] += s0 * float(xm[0]) + s1 * float(xm[32])
+                        + s2 * float(xm[64]) + s3 * float(xm[96]);
+            }
+        }
+        for (; wi < KW; ++wi) {
+            uint k = wi * 32 + lane;
+            if (k < K) {
+                float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
+                UNROLL for (int m = 0; m < M; ++m) {
+                    acc[m] += s * float(xg[(size_t)m * K + k]);
+                }
+            }
+        }
+
+        float wsc = float(wscale[(size_t)g * N + n]);
+        UNROLL for (int m = 0; m < M; ++m) {
+            total[m] += simd_sum(acc[m]) * wsc;
+        }
+    }
+
+    if (HASBIAS) {
+        float b = float(bias[n]);
+        UNROLL for (int m = 0; m < M; ++m) {
+            total[m] += b;
+        }
+    }
+    UNROLL for (int m = 0; m < M; ++m) {
+        if (lane == 0) {
+            out[(size_t)m * N + n] = total[m];
+        }
+    }
+"""
+
+_GEMV_W_SOURCE = r"""
+    const uint n = thread_position_in_grid.x / 32;
+    const uint lane = thread_position_in_grid.x % 32;
+    const uint g = thread_position_in_grid.y;
+    if (n >= N) {
+        return;
+    }
+
+    float acc[M];
+    for (int m = 0; m < M; ++m) {
+        acc[m] = 0.0f;
+    }
+
+    const device uint* wrow = w + ((size_t)g * N + n) * KW;
+    const device T* xg = x + (size_t)g * M * K;
+
+    uint wi = 0;
+    for (; (wi + 4) * 32 <= K; wi += 4) {
+        uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
+        float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
+        float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
+        float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
+        float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
+        uint k = wi * 32 + lane;
+        UNROLL for (int m = 0; m < M; ++m) {
+            const device T* xm = xg + (size_t)m * K + k;
+            acc[m] += s0 * float(xm[0]) + s1 * float(xm[32])
+                    + s2 * float(xm[64]) + s3 * float(xm[96]);
+        }
+    }
+    for (; wi < KW; ++wi) {
+        uint k = wi * 32 + lane;
+        if (k < K) {
+            float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
+            UNROLL for (int m = 0; m < M; ++m) {
+                acc[m] += s * float(xg[(size_t)m * K + k]);
+            }
+        }
+    }
+
+    float wsc = float(wscale[(size_t)g * N + n]);
+    UNROLL for (int m = 0; m < M; ++m) {
+        float r = simd_sum(acc[m]) * wsc;
+        if (lane == 0) {
+            out[((size_t)g * M + m) * N + n] = r;
+        }
+    }
+"""
+
+_GEMV_HEADER = """
+#define UNROLL _Pragma("clang loop unroll(full)")
+"""
+
+_GEMV_W_KERNEL = None
+_GEMV_OUT_KERNEL = None
+
+
+def _gemv_w_kernel():
+    global _GEMV_W_KERNEL
+    if _GEMV_W_KERNEL is None:
+        _GEMV_W_KERNEL = mx.fast.metal_kernel(
+            name="littlebit_gemv_wscale",
+            input_names=["x", "w", "wscale"],
+            output_names=["out"],
+            source=_GEMV_W_SOURCE,
+            header=_GEMV_HEADER,
+        )
+    return _GEMV_W_KERNEL
+
+
+def binary_matmul_wscale(
+    x: mx.array,
+    w_packed: mx.array,
+    k: int,
+    wscale: mx.array,
+) -> mx.array:
+    """``x @ S^T * wscale`` for decode, with ``x`` already input-scaled.
+
+    Args:
+        x: ``(G, M, K)`` activations (already multiplied by ``v2``).
+        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words.
+        wscale: ``(G, N)`` output scale (``v1*u2``).
+
+    Returns:
+        ``(G, M, N)`` float32.
+    """
+    G, M, K = x.shape
+    if K != k:
+        raise ValueError(f"x has {K} columns, packed weight expects {k}")
+    if M > MAX_M:
+        raise ValueError(f"binary_matmul_wscale handles at most {MAX_M} rows, got {M}")
+    G2, N, KW = w_packed.shape
+    if G2 != G or KW != (K + 31) // 32:
+        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
+    (out,) = _gemv_w_kernel()(
+        inputs=[x, w_packed, wscale],
+        template=[("T", x.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW), ("G", G)],
+        grid=(32 * N, G, 1),
+        threadgroup=(GEMV_THREADGROUP, 1, 1),
+        output_shapes=[(G, M, N)],
+        output_dtypes=[mx.float32],
+    )
+    return out
+
+
+def _gemv_out_kernel():
+    global _GEMV_OUT_KERNEL
+    if _GEMV_OUT_KERNEL is None:
+        _GEMV_OUT_KERNEL = mx.fast.metal_kernel(
+            name="littlebit_gemv_out",
+            input_names=["h", "w", "wscale", "bias"],
+            output_names=["out"],
+            source=_GEMV_OUT_SOURCE,
+            header=_GEMV_HEADER,
+        )
+    return _GEMV_OUT_KERNEL
+
+
+def binary_matmul_sum(
+    h: mx.array,
+    w_packed: mx.array,
+    k: int,
+    wscale: mx.array,
+    bias: mx.array | None = None,
+) -> mx.array:
+    """``sum_g (h_g @ S_g^T) * wscale_g + bias`` for decode.
+
+    Args:
+        h: ``(G, M, K)`` intermediate activations.
+        w_packed: ``(G, N, ceil(K/32))`` ``uint32`` words.
+        wscale: ``(G, N)`` per-branch output scale (``u1``).
+        bias: Optional ``(N,)`` bias.
+
+    Returns:
+        ``(M, N)`` float32.
+    """
+    G, M, K = h.shape
+    if K != k:
+        raise ValueError(f"h has {K} columns, packed weight expects {k}")
+    if M > MAX_M:
+        raise ValueError(f"binary_matmul_sum handles at most {MAX_M} rows, got {M}")
+    G2, N, KW = w_packed.shape
+    if G2 != G or KW != (K + 31) // 32:
+        raise ValueError(f"shape mismatch: h {h.shape}, w {w_packed.shape}")
+    has_bias = bias is not None
+    (out,) = _gemv_out_kernel()(
+        inputs=[h, w_packed, wscale, wscale if bias is None else bias],
+        template=[
+            ("T", h.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW), ("G", G),
+            ("HASBIAS", has_bias),
+        ],
+        grid=(32 * N, 1, 1),
+        threadgroup=(GEMV_THREADGROUP, 1, 1),
+        output_shapes=[(M, N)],
         output_dtypes=[mx.float32],
     )
     return out
@@ -321,4 +561,10 @@ def binary_matmul_tiled(
     return out
 
 
-__all__ = ["MAX_M", "binary_matmul", "binary_matmul_tiled"]
+__all__ = [
+    "MAX_M",
+    "binary_matmul",
+    "binary_matmul_tiled",
+    "binary_matmul_wscale",
+    "binary_matmul_sum",
+]

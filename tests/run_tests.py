@@ -356,6 +356,22 @@ def test_end_to_end_packed_load():
         print(f"ok  end-to-end packed load ({nq} layers, max abs diff {diff:.2e})")
 
 
+def test_head_quantization():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "tiny-littlebit"
+        cfg, _, _ = _make_synthetic_checkpoint(root)
+        model, config = lb.load_littlebit_model(
+            root, fold=False, head_bits=8, head_group_size=32
+        )
+        assert config["littlebit"]["head_bits"] == 8
+        assert isinstance(model.lm_head, nn.QuantizedLinear)
+        assert isinstance(model.model.embed_tokens, nn.QuantizedEmbedding)
+        out = model(mx.array([[1, 5, 9, 12]]))
+        mx.eval(out)
+        assert out.shape[-1] == cfg["vocab_size"]
+    print("ok  head quantization (8-bit embeddings/lm_head)")
+
+
 if __name__ == "__main__":
     test_binary_roundtrip()
     test_fold_math()
@@ -363,5 +379,6 @@ if __name__ == "__main__":
     test_detection()
     test_end_to_end_load()
     test_end_to_end_packed_load()
+    test_head_quantization()
     test_convert_to_dense()
     print("\nAll tests passed.")

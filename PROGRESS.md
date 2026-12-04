@@ -56,14 +56,14 @@ Mod seçimi:
 - Gerçek model: [`LittleBitLLM/littlebit-qwen3-8b-0.55bpw`](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw)
   (Qwen3‑8B, LittleBit‑2, 0.55 bpw, residual, 252 quantized linear):
 
-| | Folded (dense bf16) | Packed (Metal) |
-|---|---:|---:|
-| RAM | 9.91 GB | **2.98 GB** |
-| Yükleme | 5.1 s | **1.9 s** |
-| Decode | ~9–10 tok/s | **~30–33 tok/s** (≈30 ms/token) |
-| Prefill (~1.1k token) | 416 tok/s | **380 tok/s** |
-| PPL (138 token passage) | 13.510 | 13.549 |
-| Üretilen metin | aynı | ~aynı (bf16 tiled yuvarlama) |
+| | Folded (dense bf16) | Packed (Metal) | Packed + 8-bit head | Packed + 4-bit head |
+|---|---:|---:|---:|---:|
+| RAM | 9.91 GB | 2.98 GB | **1.81 GB** | **1.19 GB** |
+| Yükleme | 5.1 s | 1.9 s | **0.6 s** | **0.6 s** |
+| Decode | ~9–10 tok/s | ~36.5 tok/s | **~47.5 tok/s** | **~55 tok/s** |
+| Prefill (~1.1k token) | 416 tok/s | 380 tok/s | ~383 tok/s | ~383 tok/s |
+| PPL (README, 2847 token) | 156.32 | 156.41 | 156.39 | 159.96 (+2.3%) |
+| PPL (138 token passage) | 13.510 | 13.549 | 13.48 | 14.06 |
 
 - Gerçek checkpoint header + tek katman byte doğrulaması: `U_packed` int32,
   `*_shape` I64, ölçekler BF16; unpack sonucu tam `{-1,+1}`; fold sonlu/makul.
@@ -128,6 +128,8 @@ Tüm öncelikli yapılacaklar uygulandı:
 8. **Paketleme/sürümleme (`pyproject.toml`, `__init__.py`, `LICENSE`):** `0.2.0` sürüm senkronu, CLI script giriş noktaları (`mlx-littlebit-convert`, `mlx-littlebit-bench`, `mlx-littlebit-ppl`), MIT lisans + Samsung Labs CC BY-NC 4.0 atıfı.
 9. **Dense dönüşüm bellek optimizasyonu (`mlx_littlebit/convert.py`):** `--tie-embeddings` ile `lm_head.weight` düşürme ve katman katman `gc.collect()`.
 10. **Prefill unpack cache kaldırıldı:** Tiled GEMM prefill'i folded'a yaklaştırdığı için `cache_unpacked` / `MLX_LITTLEBIT_UNPACK_CACHE` / `clear_cache()` gereksiz kaldı ve 10 GB'a çıkan bellek tepesini önlüyor.
+11. **Decode GEMV'de ölçek/bias/branch füzyonu (`mlx_littlebit/kernels.py`):** `v1·u2` çıkış ölçeği stage 1 epiloğunda, `u1` + main/residual toplamı + bias stage 2'de hesaplanıyor; katman başına ~6 launch 3'e indi. Input ölçeği `x·v2` bilerek dışarıda bırakıldı: stage 1'e gömmek her latent satır için çarpımı tekrarladığından 8B'de ~%30 daha yavaştı (42 → 55 tok/s farkı).
+12. **Opsiyonel head quantization (`loading.py`):** LittleBit embedding/lm_head'i 16-bit bırakıyor; 8B'de 2.5 GB'ı bunlar oluşturuyor. `head_bits=8` (≈kayıpsız, +~30% decode) veya `head_bits=4` (+~50% decode, PPL +2.3%) ile `nn.Embedding`/`lm_head` mlx-lm group quantization'a çevriliyor. `MLX_LITTLEBIT_HEAD_BITS` env ve `--head-bits` CLI.
 
 ## Yeniden üretim notları
 
