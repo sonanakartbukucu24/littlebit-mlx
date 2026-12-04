@@ -49,5 +49,5 @@ python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$OUT" "$BUILD/ml
 echo
 ls -lh "$OUT"
 echo
-echo "Install (after: pip uninstall -y mlx mlx-lm; keep mlx-metal):"
+echo "Install (after: pip uninstall -y mlx mlx-lm; mlx-metal is pulled in as a dependency):"
 echo "  pip install $OUT/mlx_littlebit-*.whl $OUT/mlx_littlebit_lm-*.whl"
