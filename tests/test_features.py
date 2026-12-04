@@ -171,7 +171,7 @@ def test_speed_decode():
 
     Packed decode reads ~1/29 of the bytes of a dense bf16 layer: it must beat it clearly.
 
-    Measured on M4: 0.25x. A regression like a single-threadgroup kernel gives > 1x.
+    Measured on M4: 0.19x. A regression like a single-threadgroup kernel gives > 1x.
     """
     if not METAL:
         return
@@ -187,7 +187,7 @@ def test_speed_prefill():
 
     Packed prefill (tiled kernel) against folded (MLX matmul on dense factors).
 
-    Measured on M4: 1.13x. Re-reading weights per token gives > 5x.
+    Measured on M4: 1.21x. Re-reading weights per token gives > 5x.
     """
     if not METAL:
         return
