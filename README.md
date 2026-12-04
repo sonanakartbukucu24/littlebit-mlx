@@ -107,6 +107,35 @@ Differences from the original: the SVD is exact (`mx.linalg.svd`) instead of the
 
 Training on a Mac is for small models and for studying the method: Qwen3-0.6B runs at ~198 tokens/s and needs 10.2 GB at sequence length 1024. Training at a useful scale (hundreds of millions of tokens) is better done with the original code on NVIDIA GPUs.
 
+### Inside mlx-lm
+
+LittleBit also runs inside [mlx-lm](https://github.com/ml-explore/mlx-lm) as a quantization method of its own, next to DWQ and AWQ, with no patch. This integration is in a local fork of mlx-lm and is not published yet.
+
+| file in the mlx-lm fork | content |
+|---|---|
+| `mlx_lm/kernels/littlebit.py` | the Metal kernels of this port |
+| `mlx_lm/layers/littlebit.py` | `LittleBitLinear` (packed / folded), bit packing, `littlebit_quantize` |
+| `mlx_lm/utils.py` (+15 lines) | `load_model` finds LittleBit checkpoints from their weights |
+| `mlx_lm/quant/littlebit.py` | training: the `mlx_lm.littlebit` command |
+| `mlx_lm/LITTLEBIT.md` | documentation; `LEARNED_QUANTS.md` links to it |
+| `tests/test_littlebit.py` | 9 tests |
+
+```bash
+mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello"
+mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path out --eff-bit 0.55 --residual --use-itq
+```
+
+Options go through mlx-lm's model configuration: `load(path, model_config={"littlebit_mode": "folded", "littlebit_head_bits": 4})`.
+
+Checks on the fork (Apple M4):
+
+- The tiny Llama, Qwen3 and Phi-3 checkpoints of `tests/fixtures` load through mlx-lm's own `load_model` and match the Hugging Face transformers logits within bf16 precision, as in this package.
+- Decode on Qwen3-8B shapes: 32.8 tok/s with a 16-bit head, 45.5 tok/s with a 4-bit head (same as this package).
+- `mlx_lm.littlebit` trained Qwen3-0.6B for 3 steps and saved it; `mlx_lm.generate` loaded the result with no patch.
+- The 9 new tests pass, and so do mlx-lm's `test_models` (136 tests), `test_awq`, `test_kernels`, `test_model_packages`, `test_tuner_utils` and `test_losses`.
+
+The integration cannot go to the official mlx-lm: the LittleBit code is CC BY-NC 4.0 and mlx-lm is MIT. mlx-lm's contribution rules also require that the person who submits code understands every line and discloses the use of AI tools.
+
 ### Benchmarks
 
 Apple M4, 16 GB, bf16, mlx 0.32.4, mlx-lm 0.32.2.
@@ -295,6 +324,35 @@ littlebit-train --model Qwen/Qwen3-0.6B --output ./qwen3-0.6b-littlebit \
 Orijinalden farklar: SVD, rastgeleleştirilmiş `torch.svd_lowrank` yerine kesin (`mx.linalg.svd`); bu yüzden başlangıç yaklaşımı aynı ya da biraz daha iyi. Ölçek vektörlerinin işareti pozitife sabitlenir; çarpım değişmez.
 
 Mac'te eğitim küçük modeller ve yöntemi incelemek içindir: Qwen3-0.6B ~198 token/s hızla eğitilir ve dizi uzunluğu 1024'te 10.2 GB bellek ister. Kullanılabilir ölçekte eğitim (yüz milyonlarca token) için orijinal kod ve NVIDIA GPU'lar daha uygundur.
+
+### mlx-lm içinde
+
+LittleBit, [mlx-lm](https://github.com/ml-explore/mlx-lm) içinde de DWQ ve AWQ'nun yanında ayrı bir kuantizasyon yöntemi olarak, yama gerekmeden çalışır. Bu entegrasyon mlx-lm'in yerel bir kopyasında (fork) duruyor ve henüz yayımlanmadı.
+
+| mlx-lm kopyasındaki dosya | içerik |
+|---|---|
+| `mlx_lm/kernels/littlebit.py` | bu portun Metal çekirdekleri |
+| `mlx_lm/layers/littlebit.py` | `LittleBitLinear` (packed / folded), bit paketleme, `littlebit_quantize` |
+| `mlx_lm/utils.py` (+15 satır) | `load_model` LittleBit checkpoint'lerini ağırlıklarından tanır |
+| `mlx_lm/quant/littlebit.py` | eğitim: `mlx_lm.littlebit` komutu |
+| `mlx_lm/LITTLEBIT.md` | belge; `LEARNED_QUANTS.md` buna bağlantı verir |
+| `tests/test_littlebit.py` | 9 test |
+
+```bash
+mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merhaba"
+mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path out --eff-bit 0.55 --residual --use-itq
+```
+
+Ayarlar mlx-lm'in model yapılandırmasıyla verilir: `load(path, model_config={"littlebit_mode": "folded", "littlebit_head_bits": 4})`.
+
+Kopya üzerindeki kontroller (Apple M4):
+
+- `tests/fixtures` altındaki küçük Llama, Qwen3 ve Phi-3 checkpoint'leri mlx-lm'in kendi `load_model`'ıyla açılıyor ve Hugging Face transformers logit'leriyle bf16 hassasiyetinde eşleşiyor; bu paketteki sonuçlarla aynı.
+- Qwen3-8B boyutlarında decode: 16-bit head ile 32.8 tok/s, 4-bit head ile 45.5 tok/s (bu paketle aynı).
+- `mlx_lm.littlebit`, Qwen3-0.6B'yi 3 adım eğitip kaydetti; `mlx_lm.generate` sonucu yamasız açtı.
+- Yeni 9 test geçiyor. mlx-lm'in kendi `test_models` (136 test), `test_awq`, `test_kernels`, `test_model_packages`, `test_tuner_utils` ve `test_losses` testleri de geçiyor.
+
+Bu entegrasyon resmi mlx-lm'e gönderilemez: LittleBit kodu CC BY-NC 4.0, mlx-lm ise MIT lisanslı. Ayrıca mlx-lm'in katkı kuralları, kodu gönderen kişinin her satırı anlamasını ve yapay zeka araçlarını kullandıysa bunu belirtmesini istiyor.
 
 ### Ölçümler
 
