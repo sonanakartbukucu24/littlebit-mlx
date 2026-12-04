@@ -20,6 +20,19 @@ import mlx_littlebit as lb
 REAL_MODEL_DIR = Path(__file__).resolve().parents[1] / "models" / "qwen3-8b-littlebit"
 
 
+def _metal_available() -> bool:
+    """GitHub's macOS VMs may expose no Metal device."""
+    metal = getattr(mx, "metal", None)
+    try:
+        return bool(metal is not None and metal.is_available())
+    except Exception:
+        return False
+
+
+HAS_METAL = _metal_available()
+NEEDS_METAL = pytest.mark.skipif(not HAS_METAL, reason="Metal GPU not available")
+
+
 def _np_pack(t: np.ndarray) -> np.ndarray:
     rows, cols = t.shape
     words = (cols + 31) // 32
@@ -202,6 +215,7 @@ def _make_packed_layer(rng, out_d, in_d, s, residual, dtype, bias=False):
     return layer, pairs
 
 
+@NEEDS_METAL
 @pytest.mark.parametrize("batch", [1, 3, 8, 9, 40, 129])
 @pytest.mark.parametrize("residual", [False, True])
 @pytest.mark.parametrize("dtype,tol", [(mx.float32, 1e-5), (mx.bfloat16, 3e-2)])
@@ -235,15 +249,20 @@ def test_end_to_end_folded_and_packed(synthetic_checkpoint):
     ids = mx.array([[1, 5, 9, 12, 3, 7, 2, 11]])
     out_dense = dense(ids)
 
-    model_f, cfg_f = load_model(root)
+    model_f, cfg_f = load_model(root, fold=True)
+    assert cfg_f["littlebit"]["mode"] == "folded"
     assert cfg_f["littlebit"]["converted_layers"] == nq
     assert float(mx.max(mx.abs(out_dense - model_f(ids)))) < 1e-3
+
+    if not HAS_METAL:
+        pytest.skip("packed path needs a Metal GPU")
 
     model_p, cfg_p = lb.load_littlebit_model(root, fold=False)
     assert cfg_p["littlebit"]["mode"] == "packed"
     assert float(mx.max(mx.abs(out_dense - model_p(ids)))) < 1e-3
 
 
+@NEEDS_METAL
 def test_packed_head_quantization(synthetic_checkpoint):
     root, cfg, _, _ = synthetic_checkpoint
     model, config = lb.load_littlebit_model(
@@ -270,7 +289,15 @@ def test_convert_to_dense_and_tie_embeddings(synthetic_checkpoint, tmp_path: Pat
     assert "lm_head.weight" not in saved_weights
 
 
-@pytest.mark.parametrize("fold", [True, False])
+@pytest.mark.parametrize(
+    "fold",
+    [
+        True,
+        pytest.param(
+            False, marks=pytest.mark.skipif(not HAS_METAL, reason="Metal GPU not available")
+        ),
+    ],
+)
 def test_fused_qkv_mapping_roundtrip(fold: bool):
     """Verify fused qkv_proj <-> separate q/k/v_proj preparation."""
     class SplitAttn(nn.Module):
@@ -305,8 +332,8 @@ def test_fused_qkv_mapping_roundtrip(fold: bool):
 
 
 @pytest.mark.skipif(
-    not REAL_MODEL_DIR.exists(),
-    reason="Real LittleBit checkpoint not downloaded under models/qwen3-8b-littlebit",
+    not REAL_MODEL_DIR.exists() or not HAS_METAL,
+    reason="Real LittleBit checkpoint or Metal GPU not available",
 )
 def test_real_model_smoke():
     model, config = lb.load_littlebit_model(REAL_MODEL_DIR, fold=False)
