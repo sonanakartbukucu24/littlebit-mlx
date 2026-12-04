@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-littlebit"
+version = "0.32.4.post1"
+description = "MLX frontend with LittleBit sub-1-bit quantization layers"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "mlx-metal==0.32.4; platform_system == 'Darwin'",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["mlx*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+mlx = ["*.so", "core/*.pyi", "core/**/*.pyi"]

@@ -18,3 +18,7 @@ venv/
 
 # Integration checkouts
 integration/work/
+
+# Package build scratch
+packages/.build/
+packages/dist/

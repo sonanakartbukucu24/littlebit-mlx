@@ -231,6 +231,30 @@ and mlx-lm source trees (pinned to `mlx v0.32.4` and `mlx-lm v0.32.0`):
 See [`integration/README.md`](integration/README.md) for apply/test commands
 and the option precedence (`fold`, `head_bits` via config or env).
 
+### Drop-in packages
+
+`packages/` builds two installable distributions that replace the upstream
+frontends while keeping the same imports:
+
+| Distribution | Import | Replaces |
+|---|---|---|
+| `mlx-littlebit` | `mlx` | the `mlx` Python frontend + `core.so` |
+| `mlx-littlebit-lm` | `mlx_lm` | `mlx-lm` and all its CLIs |
+
+The compiled runtime (`libmlx.dylib`, `mlx.metallib`) stays in `mlx-metal`,
+which `mlx-littlebit` depends on. Build and install:
+
+```bash
+./packages/build_wheels.sh
+pip uninstall -y mlx mlx-lm                 # keep mlx-metal
+pip install packages/dist/mlx_littlebit-*.whl packages/dist/mlx_littlebit_lm-*.whl
+```
+
+After that `import mlx`, `import mlx_lm` and `mlx_lm.generate` behave as
+before, with `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear` and native
+LittleBit checkpoint loading. See [`packages/README.md`](packages/README.md)
+for caveats (distribution names vs import names, ABI-specific `core.so`).
+
 ## Notes & limitations
 
 * **Memory**: folded `W_in`/`W_out` are dense `(hidden, in)` / `(out, hidden)`
