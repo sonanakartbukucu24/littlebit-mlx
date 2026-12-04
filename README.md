@@ -2,9 +2,9 @@
 
 **[English](#english)** · **[Türkçe](#türkçe)**
 
-This branch adds [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) to [mlx-lm](https://github.com/ml-explore/mlx-lm) as a quantization method of its own. For the standalone `littlebit_mlx` package, see the README of the [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) branch.
+This branch adds [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) to [mlx-lm](https://github.com/ml-explore/mlx-lm) as a quantization method of its own, in two forms: a patch for an mlx-lm clone (`integrations/mlx-lm`) and a pip package for the unmodified mlx-lm (`integrations/pypi/mlx-lm-littlebit`). For the standalone `littlebit_mlx` package, see the README of the [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) branch.
 
-Bu dal, [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)'i [mlx-lm](https://github.com/ml-explore/mlx-lm)'e ayrı bir kuantizasyon yöntemi olarak ekler. Bağımsız `littlebit_mlx` paketi için [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) dalının README'sine bakın.
+Bu dal, [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)'i [mlx-lm](https://github.com/ml-explore/mlx-lm)'e ayrı bir kuantizasyon yöntemi olarak iki biçimde ekler: bir mlx-lm klonu için patch (`integrations/mlx-lm`) ve değiştirilmemiş mlx-lm için pip paketi (`integrations/pypi/mlx-lm-littlebit`). Bağımsız `littlebit_mlx` paketi için [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) dalının README'sine bakın.
 
 ---
 
@@ -72,6 +72,34 @@ Apple M4, 16 GB, mlx 0.32.4, mlx-lm at `3c5fda5`:
 | `mlx_lm.littlebit` on Qwen3-0.6B, 3 steps | trains and saves; `mlx_lm.generate` loads the result with no patch |
 
 `test_models`, `test_awq` and `test_tuner_utils` call `mx.distributed.init()`, which aborts on this machine because conda's MPICH is installed (MLX expects Open MPI). This also happens without the integration. These suites were run with a one-process `ring` group.
+
+### PyPI package: `integrations/pypi/mlx-lm-littlebit`
+
+The same code is also packaged as a plugin for the unmodified mlx-lm, so it can be installed with pip instead of patching an mlx-lm clone:
+
+```bash
+pip install mlx-lm-littlebit     # after it is uploaded to PyPI
+mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello"
+mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
+```
+
+mlx-lm has no plugin interface for quantization methods. The wheel installs `mlx_lm_littlebit.pth`: at Python start it adds an import hook that imports nothing heavy, and when `mlx_lm.utils` is imported, the hook wraps `load_model`. LittleBit checkpoints load with LittleBit layers; all other checkpoints go to mlx-lm unchanged. `MLX_LM_LITTLEBIT_DISABLE=1` turns the hook off. The package has its own README (shown on PyPI), license files and 12 tests.
+
+| check | result |
+|---|---|
+| `python -m build` | `mlx_lm_littlebit-0.1.0.tar.gz` and `mlx_lm_littlebit-0.1.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `twine check --strict` | passes for both files |
+| wheel in a clean virtual environment | the 12 tests pass; Python start does not import mlx; the hook is active after `import mlx_lm.utils` |
+| `mlx_lm.littlebit` from the wheel, Qwen3-0.6B, 2 steps | trains and saves |
+| `python -m mlx_lm generate` on that output | loads it through the hook; with `MLX_LM_LITTLEBIT_DISABLE=1` the same command fails ("parameters not in model"), so the support comes from the package |
+
+To build and upload (needs a PyPI account and an API token):
+
+```bash
+cd integrations/pypi/mlx-lm-littlebit
+python -m build
+twine upload dist/*            # or first: twine upload --repository testpypi dist/*
+```
 
 ### License and upstream
 
@@ -143,6 +171,34 @@ Apple M4, 16 GB, mlx 0.32.4, mlx-lm `3c5fda5`:
 | `mlx_lm.littlebit`, Qwen3-0.6B, 3 adım | eğitip kaydediyor; `mlx_lm.generate` sonucu yamasız açıyor |
 
 `test_models`, `test_awq` ve `test_tuner_utils`, `mx.distributed.init()` çağırıyor. Bu çağrı, Anaconda'nın MPICH paketi kurulu olduğu için bu makinede süreci durduruyor (MLX Open MPI bekliyor). Aynı durum entegrasyon olmadan da yaşanıyor. Bu test paketleri tek süreçlik `ring` grubuyla çalıştırıldı.
+
+### PyPI paketi: `integrations/pypi/mlx-lm-littlebit`
+
+Aynı kod, değiştirilmemiş mlx-lm için bir eklenti olarak da paketlendi. Böylece bir mlx-lm klonuna patch uygulamak yerine pip ile kurulabilir:
+
+```bash
+pip install mlx-lm-littlebit     # PyPI'a yüklendikten sonra
+mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merhaba"
+mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
+```
+
+mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_lm_littlebit.pth` dosyasını kurar: Python açılırken ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler; `mlx_lm.utils` içe aktarıldığında kanca `load_model`'ı sarmalar. LittleBit checkpoint'leri LittleBit katmanlarıyla yüklenir; diğer bütün checkpoint'ler hiç değişmeden mlx-lm'e gider. `MLX_LM_LITTLEBIT_DISABLE=1` kancayı kapatır. Paketin kendi README'si (PyPI'da görünen), lisans dosyaları ve 12 testi var.
+
+| kontrol | sonuç |
+|---|---|
+| `python -m build` | `mlx_lm_littlebit-0.1.0.tar.gz` ve `mlx_lm_littlebit-0.1.0-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `twine check --strict` | iki dosya için de geçiyor |
+| wheel, temiz bir sanal ortamda | 12 test geçiyor; Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası kanca etkin |
+| wheel'den gelen `mlx_lm.littlebit`, Qwen3-0.6B, 2 adım | eğitip kaydediyor |
+| o çıktı üzerinde `python -m mlx_lm generate` | kanca üzerinden açıyor; `MLX_LM_LITTLEBIT_DISABLE=1` ile aynı komut başarısız oluyor ("parameters not in model"), yani desteği paket sağlıyor |
+
+Derleyip yüklemek için (PyPI hesabı ve API token'ı gerekir):
+
+```bash
+cd integrations/pypi/mlx-lm-littlebit
+python -m build
+twine upload dist/*            # ya da önce: twine upload --repository testpypi dist/*
+```
 
 ### Lisans ve resmi mlx-lm
 

@@ -8,3 +8,4 @@ build/
 dist/
 !tests/fixtures/**/*.safetensors
 /mlx-lm/
+.pytest_cache/
