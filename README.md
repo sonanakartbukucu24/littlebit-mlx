@@ -1,449 +1,156 @@
-# littlebit-mlx
+# littlebit-mlx — mlx-lm integration branch
 
 **[English](#english)** · **[Türkçe](#türkçe)**
+
+This branch adds [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) to [mlx-lm](https://github.com/ml-explore/mlx-lm) as a quantization method of its own. For the standalone `littlebit_mlx` package, see the README of the [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) branch.
+
+Bu dal, [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit)'i [mlx-lm](https://github.com/ml-explore/mlx-lm)'e ayrı bir kuantizasyon yöntemi olarak ekler. Bağımsız `littlebit_mlx` paketi için [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev) dalının README'sine bakın.
 
 ---
 
 ## English
 
-An **MLX** port of [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) (NeurIPS 2025 / ICML 2026) for Apple Silicon. It loads checkpoints trained by the original PyTorch/CUDA code directly, without conversion, runs them on the GPU through Metal kernels that read the 1-bit packed weights, and can also train LittleBit models on a Mac.
+With this integration, mlx-lm loads LittleBit checkpoints by itself, with no patch at run time, and the new `mlx_lm.littlebit` command trains LittleBit models, next to `mlx_lm.dwq` and `mlx_lm.awq`.
 
-### What was ported
+### What is in `integrations/mlx-lm/`
 
-The original repository has no custom `.cu` kernels. The CUDA-dependent parts are PyTorch's cuBLAS matmuls, the `cuda:{LOCAL_RANK}` device placement and the loading pipeline. Their MLX counterparts:
-
-| PyTorch (original) | MLX (this port) |
+| path | content |
 |---|---|
-| `quantization/modules/littlebit.py` → `LittleBitLinear.forward` | `littlebit_mlx/layers.py` → `LittleBitLinear` |
-| `quantization/utils/binary_packer.py` (int32, lsb_first, −1→1) | `littlebit_mlx/packing.py` (same bit format) |
-| Dense ±1 matmuls in cuBLAS | `littlebit_mlx/kernels.py`: Metal kernels on the packed bits: SIMD-group GEMVs for decode, a tiled `simdgroup_matrix` GEMM for prefill |
-| `_compute_forward_fp16` (fp16 overflow guard) | fp32 accumulation in the kernels; power-of-two balancing in folded fp16 |
-| `fold_for_inference()` | `mode="folded"` |
-| `quant_util.load_quantized_model` + HF `AutoModel` | `littlebit_mlx/loader.py` + mlx-lm architectures |
-| `PhiQKVSplitAttention` (q/k/v split) | `ConcatLinear` in place of mlx-lm's `qkv_proj` |
-| `eval.py` (perplexity) | `littlebit_mlx/ppl.py` (same WikiText-2 and C4 windows) |
-| `eval.py` (zero-shot, lm-eval) | `littlebit-lm evaluate` |
-| `main.py`, `utils/kd_utils.py`, `utils/datautils.py` (QAT) | `littlebit_mlx/train.py` |
-| Training path of `LittleBitLinear`, `binary.py` (SmoothSign / STE) | `littlebit_mlx/qat.py` |
-
-`split_dim` and the residual pair are read from the tensor shapes. Packed (`*_packed` / `*_shape`) and legacy unpacked (float `U` / `V`) safetensors checkpoints are supported.
+| `files/mlx_lm/kernels/littlebit.py` | Metal kernels on the 1-bit packed factors: decode GEMVs and a tiled prefill GEMM |
+| `files/mlx_lm/layers/littlebit.py` | `LittleBitLinear` (`packed` / `folded`, fp16 balancing), bit packing, `littlebit_quantize` |
+| `files/mlx_lm/quant/littlebit.py` | training: SVD / ITQ initialization, SmoothSign / STE, distillation, export in the PyTorch format |
+| `files/mlx_lm/LITTLEBIT.md` | documentation inside mlx-lm |
+| `files/tests/test_littlebit.py` | 9 tests |
+| `mlx-lm.patch` | changes to existing mlx-lm files: `utils.py` (+15 lines: detection in `load_model`, optional head quantization), `cli.py` and `pyproject.toml` (the `littlebit` command), `LEARNED_QUANTS.md` (a link to `LITTLEBIT.md`) |
+| `BASE_COMMIT` | the mlx-lm commit that the patch was made and tested on (`3c5fda5`) |
+| `install.sh` | applies the patch and copies the files into an mlx-lm clone |
 
 ### Install
 
 ```bash
-pip install .            # from this folder; also installs mlx, mlx-lm and tqdm
-pip install ".[eval]"    # optional: read WikiText-2 without `datasets` (pandas, pyarrow)
+git clone https://github.com/ml-explore/mlx-lm.git
+git -C mlx-lm checkout 3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca   # optional: the tested commit
+sh integrations/mlx-lm/install.sh mlx-lm
+pip install -e mlx-lm
 ```
 
-This installs four commands: `littlebit-generate`, `littlebit-ppl`, `littlebit-lm` and `littlebit-train`. Each also runs as `python -m littlebit_mlx.<name>`.
+On a different mlx-lm commit, `install.sh` prints a note, and the patch may need small changes.
 
-### Usage
-
-```bash
-littlebit-generate --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "The capital of France is" --max-tokens 64
-littlebit-ppl --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --dataset wikitext2   # or --dataset c4
-```
-
-If a checkpoint has no tokenizer files, add `--tokenizer <base model>` (or it is taken from `base_model.json`).
-
-From Python:
-
-```python
-from mlx_lm import generate
-from littlebit_mlx import load
-
-model, tokenizer, config = load("LittleBitLLM/littlebit-qwen3-8b-0.55bpw", mode="packed", head_bits=None)
-print(generate(model, tokenizer, prompt="Hello", max_tokens=50))
-```
-
-#### With mlx-lm tools
-
-After `patch_mlx_lm()`, `mlx_lm.load(...)` recognises LittleBit checkpoints, so `mlx_lm.generate`, `stream_generate` and mlx-lm's chat, server and evaluation tools work unchanged. Other models load as before. The patch lives in the current process only.
-
-```python
-import littlebit_mlx
-littlebit_mlx.patch_mlx_lm(mode="packed", head_bits=None)
-
-from mlx_lm import load, generate
-model, tokenizer = load("LittleBitLLM/littlebit-qwen3-8b-0.55bpw")
-```
-
-`littlebit-lm` applies the patch and runs an mlx-lm command; everything after the command name goes to mlx-lm:
-
-```bash
-littlebit-lm generate --model <checkpoint> --prompt "Hello"
-littlebit-lm chat     --model <checkpoint>
-littlebit-lm server   --model <checkpoint> --port 8080        # OpenAI-compatible API
-littlebit-lm evaluate --model <checkpoint> --tasks arc_easy piqa # needs `pip install lm-eval`
-```
-
-- `evaluate` scores zero-shot tasks without a chat template, like the original `eval.py` (pass `--apply-chat-template` to change).
-- Options come from the environment: `LITTLEBIT_MLX_MODE=packed|folded`, `LITTLEBIT_MLX_HEAD_BITS=4|6|8`, `LITTLEBIT_MLX_DTYPE=bfloat16|float16|float32`.
-- With conda's `mpich` installed, plain `mlx_lm.server` / `mlx_lm.evaluate` abort in `mx.distributed.init()` (MLX expects Open MPI). `littlebit-lm` gives a single process MLX's one-process `ring` group, so it is not affected.
-
-#### Modes
-
-- **`packed`** (default): weights stay at 1 bit. Decode (≤ 8 tokens) runs two SIMD-group GEMVs per layer; the second one handles all branches of a row, the scale `u1` and the branch sum in one pass. Prefill runs a tiled GEMM that unpacks the bits tile by tile in threadgroup memory and multiplies on the 8×8 matrix units, with the `v2`, `v1·u2` and `u1` scales and the branch sum fused in. No dense copy of the weights is ever made.
-- **`folded`**: the scales are folded into dense `W_in` / `W_out` at load time, like PyTorch's `fold_for_inference()`. Slightly faster prefill, 16× the weight memory. In fp16, each branch's `W_in` / `W_out` are rebalanced by a power of two (exact); a layer that still does not fit falls back to `packed` with a warning, as the original does not fold in fp16.
-- **`head_bits`** (optional, not part of LittleBit): quantizes the embeddings and `lm_head`, which stay 16-bit in LittleBit and dominate decode bandwidth on large vocabularies.
-
-### Training (QAT)
-
-The MLX counterpart of the original `main.py` + `KDTrainer`; turns a dense model into a LittleBit model:
-
-```bash
-littlebit-train --model Qwen/Qwen3-0.6B --output ./qwen3-0.6b-littlebit \
-    --dataset wikitext2 --eff-bit 0.55 --residual --use-itq --epochs 1 --lr 4e-5 --seq-len 1024
-```
-
-- **Student:** every `Linear` except `lm_head` becomes a `TrainableLittleBitLinear`, initialised by SVD; `--use-itq` is LittleBit-2's joint ITQ initialisation. Embeddings and `lm_head` are frozen and shared with the teacher. Norms and all LittleBit parameters train in fp32.
-- **Binary factors:** `sign` in the forward pass, SmoothSign (α = 100) or STE gradient in the backward pass.
-- **Loss:** KL between teacher and student logits (`batchmean`) + `--l2l-scale` × the sum of the hidden-state MSEs.
-- **Optimiser:** AdamW (weight decay 0), linear warmup then cosine; gradient checkpointing per transformer block.
-- **Data:** `wikitext2`, `c4` or `c4_wiki` (grouped in 1000-document batches as in the original), or `--text-file`.
-- **Output:** a Hugging Face folder in the PyTorch LittleBit format. It loads in `littlebit_mlx` and in the original `load_quantized_model` / `eval.py` with the same logits.
-
-Differences from the original: the SVD is exact (`mx.linalg.svd`) instead of the randomized `torch.svd_lowrank`, so the initial approximation is equal or slightly better; the sign of the scale vectors is fixed to positive (the product is unchanged).
-
-Training on a Mac is for small models and for studying the method: Qwen3-0.6B runs at ~198 tokens/s and needs 10.2 GB at sequence length 1024. Training at a useful scale (hundreds of millions of tokens) is better done with the original code on NVIDIA GPUs.
-
-### Inside mlx-lm
-
-LittleBit also runs inside [mlx-lm](https://github.com/ml-explore/mlx-lm) as a quantization method of its own, next to DWQ and AWQ, with no patch. This integration is in a local fork of mlx-lm and is not published yet.
-
-| file in the mlx-lm fork | content |
-|---|---|
-| `mlx_lm/kernels/littlebit.py` | the Metal kernels of this port |
-| `mlx_lm/layers/littlebit.py` | `LittleBitLinear` (packed / folded), bit packing, `littlebit_quantize` |
-| `mlx_lm/utils.py` (+15 lines) | `load_model` finds LittleBit checkpoints from their weights |
-| `mlx_lm/quant/littlebit.py` | training: the `mlx_lm.littlebit` command |
-| `mlx_lm/LITTLEBIT.md` | documentation; `LEARNED_QUANTS.md` links to it |
-| `tests/test_littlebit.py` | 9 tests |
+### Use
 
 ```bash
 mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello"
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path out --eff-bit 0.55 --residual --use-itq
 ```
 
-Options go through mlx-lm's model configuration: `load(path, model_config={"littlebit_mode": "folded", "littlebit_head_bits": 4})`.
+`load_model` finds the LittleBit layers from the checkpoint weights (`<path>.U_packed`, `<path>.V_packed` and the scales), so `mlx_lm.chat`, `mlx_lm.server` and `mlx_lm.evaluate` also work. Options go through mlx-lm's model configuration:
 
-Checks on the fork (Apple M4):
+```python
+from mlx_lm import load
+model, tokenizer = load(
+    "LittleBitLLM/littlebit-qwen3-8b-0.55bpw",
+    model_config={"littlebit_mode": "packed", "littlebit_head_bits": 4},
+)
+```
 
-- The tiny Llama, Qwen3 and Phi-3 checkpoints of `tests/fixtures` load through mlx-lm's own `load_model` and match the Hugging Face transformers logits within bf16 precision, as in this package.
-- Decode on Qwen3-8B shapes: 32.8 tok/s with a 16-bit head, 45.5 tok/s with a 4-bit head (same as this package).
-- `mlx_lm.littlebit` trained Qwen3-0.6B for 3 steps and saved it; `mlx_lm.generate` loaded the result with no patch.
-- The 9 new tests pass, and so do mlx-lm's `test_models` (136 tests), `test_awq`, `test_kernels`, `test_model_packages`, `test_tuner_utils` and `test_losses`.
+- `littlebit_mode`: `"packed"` (default) keeps the factors at 1 bit and uses the Metal kernels; `"folded"` stores dense factors (faster prefill, 16× the weight memory).
+- `littlebit_head_bits`: quantizes the embeddings and `lm_head`, which LittleBit keeps in 16 bits.
 
-The integration cannot go to the official mlx-lm: the LittleBit code is CC BY-NC 4.0 and mlx-lm is MIT. mlx-lm's contribution rules also require that the person who submits code understands every line and discloses the use of AI tools.
+The options of `mlx_lm.littlebit` are in `files/mlx_lm/LITTLEBIT.md`.
 
-### Benchmarks
+### Checks
 
-Apple M4, 16 GB, bf16, mlx 0.32.4, mlx-lm 0.32.2.
+Apple M4, 16 GB, mlx 0.32.4, mlx-lm at `3c5fda5`:
 
-**One 4096×4096 layer** (`tests/bench.py`, 32 layers chained per evaluation):
+| check | result |
+|---|---|
+| `install.sh` on a fresh mlx-lm clone | files equal to the development clone |
+| `tests/test_littlebit.py` | 9 tests pass: kernels vs dense matmuls, bit packing, rank rule of the PyTorch code, SmoothSign / STE gradients, initialization, train → save → `load_model` (packed and folded), head quantization |
+| mlx-lm's own tests | pass: `test_models` (136), `test_awq`, `test_tuner_utils`, `test_kernels`, `test_model_packages`, `test_losses` |
+| tiny Llama, Qwen3, Phi-3 checkpoints of `tests/fixtures` through `load_model` | match Hugging Face transformers logits within bf16 precision, as the `littlebit_mlx` package |
+| decode on Qwen3-8B shapes (0.55 bpw, residual) | 32.8 tok/s with a 16-bit head, 45.5 tok/s with a 4-bit head, as the `littlebit_mlx` package |
+| `mlx_lm.littlebit` on Qwen3-0.6B, 3 steps | trains and saves; `mlx_lm.generate` loads the result with no patch |
 
-| eff_bit | mode | decode, 1 token | prefill, 512 tokens | weight memory |
-|---|---|---|---|---|
-| 1.0 | packed | **112 µs** | 7.5 ms | **2.0 MiB** |
-| 1.0 | folded | 370 µs | 6.4 ms | 31.3 MiB |
-| 0.55 | packed | **70 µs** | 4.3 ms | **1.1 MiB** |
-| 0.55 | folded | 206 µs | 3.5 ms | 17.1 MiB |
-| 0.1 | packed | **37 µs** | 1.1 ms | **0.2 MiB** |
-| 0.1 | folded | 40 µs | **0.6 ms** | 2.6 MiB |
-| — | dense bf16 | 353 µs | 6.3 ms | 32 MiB |
+`test_models`, `test_awq` and `test_tuner_utils` call `mx.distributed.init()`, which aborts on this machine because conda's MPICH is installed (MLX expects Open MPI). This also happens without the integration. These suites were run with a one-process `ring` group.
 
-**Decode, Qwen3-8B shapes** (36 layers, 0.55 bpw, residual; a random model with the checkpoint's exact shapes, since decode speed depends only on shapes; median of 3 runs of 128 tokens):
+### License and upstream
 
-| | 16-bit head | 4-bit head | weight memory |
-|---|---|---|---|
-| this version | **32.5 tok/s** | **45.6 tok/s** | 2.99 / 1.20 GB |
-| previous version | 30.2 tok/s | 40.2 tok/s | |
-| `byOm1f` branch v0.4.0, same script | 31.9 tok/s | 45.2 tok/s | |
-
-The second decode stage multiplies by `U`, whose inner dimension is the LittleBit rank (208–824 here), so each row reads only 7–26 packed words. The previous version gave each branch its own SIMD group and applied `u1` and the branch sum as separate GPU ops, which left each group almost no work. Now one SIMD group handles every branch of its row (`binary_matmul_sum`, idea from the `byOm1f` branch), with fully unrolled loops; without unrolling the accumulators spill out of registers and most of the gain is lost.
-
-**Prefill, 2048 tokens, real checkpoints** (`tests/bench_prefill.py`):
-
-| model | `packed` | `folded` |
-|---|---|---|
-| Qwen3-0.6B, 0.62 bpw | 902 ms (2270 tok/s) | 846 ms |
-| Qwen3-8B, 0.55 bpw | 8.06 s (254 tok/s) | does not fit in 16 GB |
-
-**Embeddings / `lm_head` quantization** (real checkpoints; decode measured with the previous version, see above for the current one):
-
-| model | perplexity, 16-bit → 4-bit head | decode | weight memory |
-|---|---|---|---|
-| Qwen3-8B (WikiText-2, 40 windows) | 22.90 → 23.36 (+2.0 %) | 29.5 → 37.7 tok/s | 2.98 → 1.19 GB |
-| Qwen3-0.6B (WikiText-2) | 36.13 → 36.74 (+1.7 %) | 106 → 104 tok/s | 0.35 → 0.12 GB |
-
-### Validation
-
-**Against the original PyTorch evaluation, real checkpoints:**
-
-| checkpoint | metric | this port | original `eval.py` |
-|---|---|---|---|
-| [LittleBitLLM/littlebit-qwen3-8b-0.55bpw](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw) | WikiText-2 perplexity | 24.489 | 24.475 |
-| same | C4 perplexity (same 256 windows as `get_c4`) | 32.091 | 32.098 |
-| same | ARC-Easy acc / acc_norm (2376 questions) | 0.444024 / 0.406987 | 0.444024 / 0.406987 |
-| [DaddyDevam/littlebit-qwen3-0.6b](https://huggingface.co/DaddyDevam/littlebit-qwen3-0.6b) | WikiText-2 perplexity | 36.13 | 36.18 (model card) |
-| Qwen3-0.6B trained here (300 steps) | logits in the original `load_quantized_model` | — | same, relative difference 6e-7 |
-
-**Test suite** (`python -m pytest tests/`, MLX only). `tests/fixtures/` (4.9 MB) holds references computed with the original PyTorch code and Hugging Face transformers; regenerate them with `sh tests/make_fixtures.sh /path/to/LittleBit /path/to/torch-python`.
-
-Last run: 2026-12-04, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 passed in 1.7 s**.
-
-| test | checks | result |
-|---|---|---|
-| `test_pack_roundtrip` | bit packing and unpacking | passed |
-| `test_kernels_against_dense` | decode and prefill kernels vs a dense matmul (odd shapes, K not a multiple of 32) | passed |
-| `test_stage2_sum_kernel` | fused stage-2 kernel: 1–3 branches, 1–8 tokens, fp32 and bf16 inputs | passed |
-| `test_layers_match_pytorch` | original `LittleBitLinear` outputs: residual / no residual, bias, 0.1 bpw, ITQ; both modes; fp32 / bf16 / fp16; 1, 7, 40 tokens | passed (fp32 error ≤ 1e-5) |
-| `test_models_match_transformers` | tiny Llama, Qwen3 and Phi-3 LittleBit checkpoints vs Hugging Face transformers logits of their dense equivalents | passed |
-| `test_qat_forward_and_gradients_match_pytorch` | training: forward output and all gradients vs the original layer (SmoothSign and STE) | passed (error ≤ 1e-6) |
-| `test_fp16_folded_balancing` | fp16 folding with scales far outside the fp16 range | passed |
-| `test_fp16_folded_fallback_to_packed` | fallback to `packed` when folding is unsafe | passed |
-| `test_mlx_lm_patch` | `mlx_lm.load` with LittleBit and with plain checkpoints | passed |
-| `test_speed_decode` | packed decode / dense bf16 time, must be < 0.6 | passed (**0.19**) |
-| `test_speed_prefill` | packed prefill / folded time, must be < 1.6 | passed (**1.21**) |
-
-The speed tests are ratios to MLX's own matmul on the same machine, so they hold on any Apple GPU; a kernel that re-reads weights per token or runs on one threadgroup comes out more than 8× slower. Without a Metal GPU (e.g. CI virtual machines) the packed path and the speed tests are skipped. `.github/workflows/test.yml` runs the suite on GitHub Actions.
-
-### Limitations
-
-- Training memory: on a 16 GB Mac, Qwen3-0.6B is at the limit at sequence length 2048 (~15.7 GB) and fits at 1024. No DeepSpeed / multi-GPU counterpart.
-- OPT is not supported (not in mlx-lm). Gemma 2/3 should work through mlx-lm but are untested.
-- Runs on the Apple GPU (Metal); the Neural Engine is not used. No iOS / iPadOS build yet.
-- `pytorch_model.bin` is not read; save the checkpoint as safetensors first.
-- Prefill in `packed` mode is 5–20 % slower than `folded` (more at small ranks); the tiled kernel is not as tuned as MLX's own matmul.
-- `littlebit-lm` replaces `mx.distributed` functions at run time in single-process runs; a future MLX release may need an update.
+The integration files derive from SamsungLabs/LittleBit, which has the **CC BY-NC 4.0** license (non-commercial). mlx-lm has the MIT license. For this reason, the integration cannot go to the official mlx-lm repository; it is for a personal fork. mlx-lm's contribution rules also require that the person who submits code understands every line, discloses the use of AI tools, and writes their own commit messages and pull requests.
 
 ---
 
 ## Türkçe
 
-[SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) (NeurIPS 2025 / ICML 2026) için Apple Silicon'da çalışan bir **MLX** portu. Orijinal PyTorch/CUDA koduyla eğitilmiş checkpoint'leri dönüştürmeden doğrudan yükler. Bunları 1-bit paketli ağırlıkları doğrudan okuyan Metal çekirdekleriyle GPU'da çalıştırır, ayrıca Mac'te LittleBit modeli eğitebilir.
+Bu entegrasyonla mlx-lm, LittleBit checkpoint'lerini çalışma anında hiçbir yama gerekmeden kendisi yükler. Yeni `mlx_lm.littlebit` komutu da `mlx_lm.dwq` ve `mlx_lm.awq`'nun yanında LittleBit modeli eğitir.
 
-### Ne taşındı
+### `integrations/mlx-lm/` içinde ne var
 
-Orijinal depoda özel bir `.cu` çekirdeği yok. CUDA'ya bağlı kısımlar şunlar: PyTorch'un cuBLAS matmul'ları, `cuda:{LOCAL_RANK}` cihaz yerleşimi ve yükleme hattı. MLX karşılıkları:
-
-| PyTorch (orijinal) | MLX (bu port) |
+| yol | içerik |
 |---|---|
-| `quantization/modules/littlebit.py` → `LittleBitLinear.forward` | `littlebit_mlx/layers.py` → `LittleBitLinear` |
-| `quantization/utils/binary_packer.py` (int32, lsb_first, −1→1) | `littlebit_mlx/packing.py` (aynı bit formatı) |
-| cuBLAS'ta yoğun ±1 matmul | `littlebit_mlx/kernels.py`: paketli bitler üzerinde Metal çekirdekleri; decode için SIMD-group GEMV'ler, prefill için döşemeli `simdgroup_matrix` GEMM |
-| `_compute_forward_fp16` (fp16 taşma önlemi) | Çekirdeklerde float32 toplama; fp16 `folded` modda 2'nin kuvvetiyle dengeleme |
-| `fold_for_inference()` | `mode="folded"` |
-| `quant_util.load_quantized_model` + HF `AutoModel` | `littlebit_mlx/loader.py` + mlx-lm mimarileri |
-| `PhiQKVSplitAttention` (q/k/v ayrımı) | mlx-lm'in `qkv_proj` katmanı yerine `ConcatLinear` |
-| `eval.py` (perplexity) | `littlebit_mlx/ppl.py` (aynı WikiText-2 ve C4 pencereleri) |
-| `eval.py` (sıfır-atış, lm-eval) | `littlebit-lm evaluate` |
-| `main.py`, `utils/kd_utils.py`, `utils/datautils.py` (QAT) | `littlebit_mlx/train.py` |
-| `LittleBitLinear` eğitim yolu, `binary.py` (SmoothSign / STE) | `littlebit_mlx/qat.py` |
-
-`split_dim` ve residual dal bilgisi tensör şekillerinden okunur. Paketli (`*_packed` / `*_shape`) ve eski, paketsiz (float `U` / `V`) safetensors checkpoint'leri desteklenir.
+| `files/mlx_lm/kernels/littlebit.py` | 1-bit paketli çarpanlar üzerinde Metal çekirdekleri: decode GEMV'leri ve döşemeli prefill GEMM'i |
+| `files/mlx_lm/layers/littlebit.py` | `LittleBitLinear` (`packed` / `folded`, fp16 dengeleme), bit paketleme, `littlebit_quantize` |
+| `files/mlx_lm/quant/littlebit.py` | eğitim: SVD / ITQ başlatma, SmoothSign / STE, distillation, PyTorch formatında kayıt |
+| `files/mlx_lm/LITTLEBIT.md` | mlx-lm içindeki belge |
+| `files/tests/test_littlebit.py` | 9 test |
+| `mlx-lm.patch` | mlx-lm'in mevcut dosyalarındaki değişiklikler: `utils.py` (+15 satır: `load_model`'da algılama, isteğe bağlı head kuantizasyonu), `cli.py` ve `pyproject.toml` (`littlebit` komutu), `LEARNED_QUANTS.md` (`LITTLEBIT.md`'ye bağlantı) |
+| `BASE_COMMIT` | patch'in hazırlandığı ve test edildiği mlx-lm commit'i (`3c5fda5`) |
+| `install.sh` | patch'i uygular ve dosyaları bir mlx-lm klonuna kopyalar |
 
 ### Kurulum
 
 ```bash
-pip install .            # bu klasörden; mlx, mlx-lm ve tqdm'i de kurar
-pip install ".[eval]"    # isteğe bağlı: `datasets` olmadan WikiText-2 okumak için (pandas, pyarrow)
+git clone https://github.com/ml-explore/mlx-lm.git
+git -C mlx-lm checkout 3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca   # isteğe bağlı: test edilen commit
+sh integrations/mlx-lm/install.sh mlx-lm
+pip install -e mlx-lm
 ```
 
-Kurulumla dört komut gelir: `littlebit-generate`, `littlebit-ppl`, `littlebit-lm` ve `littlebit-train`. Her biri `python -m littlebit_mlx.<ad>` ile de çalışır.
+mlx-lm'in başka bir commit'inde `install.sh` bir uyarı yazar; patch küçük düzeltmeler gerektirebilir.
 
 ### Kullanım
-
-```bash
-littlebit-generate --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "The capital of France is" --max-tokens 64
-littlebit-ppl --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --dataset wikitext2   # ya da --dataset c4
-```
-
-Checkpoint'te tokenizer dosyaları yoksa `--tokenizer <temel model>` ekleyin; `base_model.json` varsa tokenizer oradan alınır.
-
-Python'dan:
-
-```python
-from mlx_lm import generate
-from littlebit_mlx import load
-
-model, tokenizer, config = load("LittleBitLLM/littlebit-qwen3-8b-0.55bpw", mode="packed", head_bits=None)
-print(generate(model, tokenizer, prompt="Merhaba", max_tokens=50))
-```
-
-#### mlx-lm araçlarıyla
-
-`patch_mlx_lm()` çağrıldıktan sonra `mlx_lm.load(...)` LittleBit checkpoint'lerini tanır. Böylece `mlx_lm.generate`, `stream_generate` ve mlx-lm'in sohbet, sunucu ve değerlendirme araçları değişiklik olmadan çalışır. Diğer modeller eskisi gibi yüklenir. Yama yalnızca o Python sürecinde geçerlidir.
-
-```python
-import littlebit_mlx
-littlebit_mlx.patch_mlx_lm(mode="packed", head_bits=None)
-
-from mlx_lm import load, generate
-model, tokenizer = load("LittleBitLLM/littlebit-qwen3-8b-0.55bpw")
-```
-
-`littlebit-lm` yamayı uygulayıp bir mlx-lm komutunu çalıştırır; komut adından sonraki her şey mlx-lm'e aynen gider:
-
-```bash
-littlebit-lm generate --model <checkpoint> --prompt "Merhaba"
-littlebit-lm chat     --model <checkpoint>
-littlebit-lm server   --model <checkpoint> --port 8080        # OpenAI uyumlu API
-littlebit-lm evaluate --model <checkpoint> --tasks arc_easy piqa # `pip install lm-eval` gerekir
-```
-
-- `evaluate`, orijinal `eval.py` gibi sıfır-atış görevlerini sohbet şablonu olmadan puanlar. Değiştirmek için `--apply-chat-template` verin.
-- Ayarlar ortam değişkenleriyle verilir: `LITTLEBIT_MLX_MODE=packed|folded`, `LITTLEBIT_MLX_HEAD_BITS=4|6|8`, `LITTLEBIT_MLX_DTYPE=bfloat16|float16|float32`.
-- Anaconda'da `mpich` kuruluysa düz `mlx_lm.server` ve `mlx_lm.evaluate`, `mx.distributed.init()` içinde çöker, çünkü MLX Open MPI bekler. `littlebit-lm` tek süreçte MLX'in tek kişilik `ring` grubunu kullandığı için bu sorunu yaşamaz.
-
-#### Modlar
-
-- **`packed`** (varsayılan): Ağırlıklar 1 bit olarak kalır.
-  - Decode (≤ 8 token) katman başına iki SIMD-group GEMV ile yapılır. İkincisi bir satırın bütün dallarını, `u1` ölçeğini ve dal toplamını tek geçişte hesaplar.
-  - Prefill'de döşemeli GEMM, bitleri threadgroup belleğinde döşeme döşeme açar ve 8×8 matris birimiyle çarpar. `v2`, `v1·u2`, `u1` ölçekleri ve dal toplamı çekirdeğin içindedir.
-  - Ağırlıkların yoğun kopyası hiçbir zaman oluşmaz.
-- **`folded`**: Ölçekler yükleme anında yoğun `W_in` / `W_out` matrislerine katlanır, PyTorch'taki `fold_for_inference()` gibi. Prefill biraz daha hızlıdır ama ağırlıklar 16 kat fazla bellek tutar. fp16'da her dalın `W_in` / `W_out` matrisleri 2'nin kuvvetiyle dengelenir; sonuç birebir aynı kalır. Dengelemeden sonra hâlâ sığmayan bir katman uyarıyla `packed` yola geçer, çünkü orijinal kod da fp16'da katlamaz.
-- **`head_bits`** (isteğe bağlı, LittleBit'in parçası değil): Embedding ve `lm_head`'i kuantize eder. LittleBit bunları 16-bit bırakır; büyük sözlüklü modellerde decode'da okunan belleğin çoğu bunlardan gelir.
-
-### Eğitim (QAT)
-
-Orijinal `main.py` + `KDTrainer`'ın MLX karşılığı. Yoğun bir modelden LittleBit modeli üretir:
-
-```bash
-littlebit-train --model Qwen/Qwen3-0.6B --output ./qwen3-0.6b-littlebit \
-    --dataset wikitext2 --eff-bit 0.55 --residual --use-itq --epochs 1 --lr 4e-5 --seq-len 1024
-```
-
-- **Öğrenci:** `lm_head` dışındaki tüm `Linear` katmanlar `TrainableLittleBitLinear` olur ve SVD ile başlatılır. `--use-itq`, LittleBit-2'nin ortak ITQ başlatmasıdır. Embedding ve `lm_head` dondurulur ve öğretmenle paylaşılır. Normlar ve bütün LittleBit parametreleri float32'de eğitilir.
-- **İkili ağırlıklar:** İleri geçişte `sign`, geri geçişte SmoothSign (α = 100) ya da STE gradyanı kullanılır.
-- **Kayıp:** Öğretmen ile öğrenci logit'leri arasında KL (`batchmean`) + `--l2l-scale` × katman çıktılarının MSE toplamı.
-- **Optimizasyon:** AdamW (weight decay 0), doğrusal warmup ardından cosine; her transformer bloğunda gradient checkpointing.
-- **Veri:** `wikitext2`, `c4` ya da `c4_wiki` (orijinaldeki gibi 1000 belgelik gruplar) ya da `--text-file`.
-- **Çıktı:** PyTorch LittleBit formatında bir Hugging Face klasörü. Hem `littlebit_mlx` ile hem orijinal `load_quantized_model` / `eval.py` ile açılır ve aynı logit'leri verir.
-
-Orijinalden farklar: SVD, rastgeleleştirilmiş `torch.svd_lowrank` yerine kesin (`mx.linalg.svd`); bu yüzden başlangıç yaklaşımı aynı ya da biraz daha iyi. Ölçek vektörlerinin işareti pozitife sabitlenir; çarpım değişmez.
-
-Mac'te eğitim küçük modeller ve yöntemi incelemek içindir: Qwen3-0.6B ~198 token/s hızla eğitilir ve dizi uzunluğu 1024'te 10.2 GB bellek ister. Kullanılabilir ölçekte eğitim (yüz milyonlarca token) için orijinal kod ve NVIDIA GPU'lar daha uygundur.
-
-### mlx-lm içinde
-
-LittleBit, [mlx-lm](https://github.com/ml-explore/mlx-lm) içinde de DWQ ve AWQ'nun yanında ayrı bir kuantizasyon yöntemi olarak, yama gerekmeden çalışır. Bu entegrasyon mlx-lm'in yerel bir kopyasında (fork) duruyor ve henüz yayımlanmadı.
-
-| mlx-lm kopyasındaki dosya | içerik |
-|---|---|
-| `mlx_lm/kernels/littlebit.py` | bu portun Metal çekirdekleri |
-| `mlx_lm/layers/littlebit.py` | `LittleBitLinear` (packed / folded), bit paketleme, `littlebit_quantize` |
-| `mlx_lm/utils.py` (+15 satır) | `load_model` LittleBit checkpoint'lerini ağırlıklarından tanır |
-| `mlx_lm/quant/littlebit.py` | eğitim: `mlx_lm.littlebit` komutu |
-| `mlx_lm/LITTLEBIT.md` | belge; `LEARNED_QUANTS.md` buna bağlantı verir |
-| `tests/test_littlebit.py` | 9 test |
 
 ```bash
 mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merhaba"
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path out --eff-bit 0.55 --residual --use-itq
 ```
 
-Ayarlar mlx-lm'in model yapılandırmasıyla verilir: `load(path, model_config={"littlebit_mode": "folded", "littlebit_head_bits": 4})`.
+`load_model`, LittleBit katmanlarını checkpoint ağırlıklarından (`<path>.U_packed`, `<path>.V_packed` ve ölçekler) tanır. Bu yüzden `mlx_lm.chat`, `mlx_lm.server` ve `mlx_lm.evaluate` de çalışır. Ayarlar mlx-lm'in model yapılandırmasıyla verilir:
 
-Kopya üzerindeki kontroller (Apple M4):
+```python
+from mlx_lm import load
+model, tokenizer = load(
+    "LittleBitLLM/littlebit-qwen3-8b-0.55bpw",
+    model_config={"littlebit_mode": "packed", "littlebit_head_bits": 4},
+)
+```
 
-- `tests/fixtures` altındaki küçük Llama, Qwen3 ve Phi-3 checkpoint'leri mlx-lm'in kendi `load_model`'ıyla açılıyor ve Hugging Face transformers logit'leriyle bf16 hassasiyetinde eşleşiyor; bu paketteki sonuçlarla aynı.
-- Qwen3-8B boyutlarında decode: 16-bit head ile 32.8 tok/s, 4-bit head ile 45.5 tok/s (bu paketle aynı).
-- `mlx_lm.littlebit`, Qwen3-0.6B'yi 3 adım eğitip kaydetti; `mlx_lm.generate` sonucu yamasız açtı.
-- Yeni 9 test geçiyor. mlx-lm'in kendi `test_models` (136 test), `test_awq`, `test_kernels`, `test_model_packages`, `test_tuner_utils` ve `test_losses` testleri de geçiyor.
+- `littlebit_mode`: `"packed"` (varsayılan) çarpanları 1 bit tutar ve Metal çekirdeklerini kullanır. `"folded"` yoğun çarpanlar saklar: prefill daha hızlıdır, ağırlıklar 16 kat bellek tutar.
+- `littlebit_head_bits`: LittleBit'in 16-bit bıraktığı embedding ve `lm_head`'i kuantize eder.
 
-Bu entegrasyon resmi mlx-lm'e gönderilemez: LittleBit kodu CC BY-NC 4.0, mlx-lm ise MIT lisanslı. Ayrıca mlx-lm'in katkı kuralları, kodu gönderen kişinin her satırı anlamasını ve yapay zeka araçlarını kullandıysa bunu belirtmesini istiyor.
+`mlx_lm.littlebit` seçenekleri `files/mlx_lm/LITTLEBIT.md` dosyasında.
 
-### Ölçümler
+### Kontroller
 
-Apple M4, 16 GB, bf16, mlx 0.32.4, mlx-lm 0.32.2.
+Apple M4, 16 GB, mlx 0.32.4, mlx-lm `3c5fda5`:
 
-**Tek bir 4096×4096 katman** (`tests/bench.py`, her değerlendirmede 32 katman zincirli):
+| kontrol | sonuç |
+|---|---|
+| `install.sh`, temiz bir mlx-lm klonunda | dosyalar geliştirme klonundakilerle aynı |
+| `tests/test_littlebit.py` | 9 test geçiyor: çekirdekler yoğun matmul'a karşı, bit paketleme, PyTorch kodunun rank kuralı, SmoothSign / STE gradyanları, başlatma, eğit → kaydet → `load_model` (packed ve folded), head kuantizasyonu |
+| mlx-lm'in kendi testleri | geçiyor: `test_models` (136), `test_awq`, `test_tuner_utils`, `test_kernels`, `test_model_packages`, `test_losses` |
+| `tests/fixtures` altındaki küçük Llama, Qwen3, Phi-3 checkpoint'leri `load_model` ile | Hugging Face transformers logit'leriyle bf16 hassasiyetinde eşleşiyor; `littlebit_mlx` paketiyle aynı |
+| Qwen3-8B boyutlarında decode (0.55 bit, residual) | 16-bit head ile 32.8 tok/s, 4-bit head ile 45.5 tok/s; `littlebit_mlx` paketiyle aynı |
+| `mlx_lm.littlebit`, Qwen3-0.6B, 3 adım | eğitip kaydediyor; `mlx_lm.generate` sonucu yamasız açıyor |
 
-| eff_bit | mod | decode, 1 token | prefill, 512 token | ağırlık belleği |
-|---|---|---|---|---|
-| 1.0 | packed | **112 µs** | 7.5 ms | **2.0 MiB** |
-| 1.0 | folded | 370 µs | 6.4 ms | 31.3 MiB |
-| 0.55 | packed | **70 µs** | 4.3 ms | **1.1 MiB** |
-| 0.55 | folded | 206 µs | 3.5 ms | 17.1 MiB |
-| 0.1 | packed | **37 µs** | 1.1 ms | **0.2 MiB** |
-| 0.1 | folded | 40 µs | **0.6 ms** | 2.6 MiB |
-| — | yoğun bf16 | 353 µs | 6.3 ms | 32 MiB |
+`test_models`, `test_awq` ve `test_tuner_utils`, `mx.distributed.init()` çağırıyor. Bu çağrı, Anaconda'nın MPICH paketi kurulu olduğu için bu makinede süreci durduruyor (MLX Open MPI bekliyor). Aynı durum entegrasyon olmadan da yaşanıyor. Bu test paketleri tek süreçlik `ring` grubuyla çalıştırıldı.
 
-**Decode, Qwen3-8B boyutlarında** (36 katman, 0.55 bit, residual). Ölçüm, checkpoint'le birebir aynı boyutlarda rastgele ağırlıklı bir modelde yapıldı; decode hızı yalnızca boyutlara bağlıdır. 128 token'lık 3 çalıştırmanın ortancası:
+### Lisans ve resmi mlx-lm
 
-| | 16-bit head | 4-bit head | ağırlık belleği |
-|---|---|---|---|
-| bu sürüm | **32.5 tok/s** | **45.6 tok/s** | 2.99 / 1.20 GB |
-| önceki sürüm | 30.2 tok/s | 40.2 tok/s | |
-| `byOm1f` dalı v0.4.0, aynı betik | 31.9 tok/s | 45.2 tok/s | |
-
-Decode'un ikinci aşaması `U` ile çarpar. `U`'nun iç boyutu LittleBit rank'i olduğu için (burada 208–824) her satır yalnızca 7–26 paketli kelime okur. Önceki sürüm her dala ayrı bir SIMD grubu veriyor, `u1` çarpımını ve dal toplamını ayrı GPU işlemleriyle yapıyordu; bu yüzden gruplara neredeyse hiç iş kalmıyordu. Şimdi bir SIMD grubu satırının bütün dallarını hesaplıyor (`binary_matmul_sum`; fikir `byOm1f` dalından) ve döngüler tamamen açılıyor. Döngüler açılmadığında akümülatörler register'lardan belleğe taşıyor ve kazancın çoğu kayboluyor.
-
-**Prefill, 2048 token, gerçek checkpoint'ler** (`tests/bench_prefill.py`):
-
-| model | `packed` | `folded` |
-|---|---|---|
-| Qwen3-0.6B, 0.62 bit | 902 ms (2270 tok/s) | 846 ms |
-| Qwen3-8B, 0.55 bit | 8.06 s (254 tok/s) | 16 GB'a sığmıyor |
-
-**Embedding / `lm_head` kuantizasyonu** (gerçek checkpoint'ler; decode önceki sürümle ölçüldü, güncel değerler yukarıda):
-
-| model | perplexity, 16-bit → 4-bit head | decode | ağırlık belleği |
-|---|---|---|---|
-| Qwen3-8B (WikiText-2, 40 pencere) | 22.90 → 23.36 (+%2.0) | 29.5 → 37.7 tok/s | 2.98 → 1.19 GB |
-| Qwen3-0.6B (WikiText-2) | 36.13 → 36.74 (+%1.7) | 106 → 104 tok/s | 0.35 → 0.12 GB |
-
-### Doğrulama
-
-**Orijinal PyTorch değerlendirmesine karşı, gerçek checkpoint'ler:**
-
-| checkpoint | ölçüt | bu port | orijinal `eval.py` |
-|---|---|---|---|
-| [LittleBitLLM/littlebit-qwen3-8b-0.55bpw](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw) | WikiText-2 perplexity | 24.489 | 24.475 |
-| aynı | C4 perplexity (`get_c4` ile aynı 256 pencere) | 32.091 | 32.098 |
-| aynı | ARC-Easy acc / acc_norm (2376 soru) | 0.444024 / 0.406987 | 0.444024 / 0.406987 |
-| [DaddyDevam/littlebit-qwen3-0.6b](https://huggingface.co/DaddyDevam/littlebit-qwen3-0.6b) | WikiText-2 perplexity | 36.13 | 36.18 (model kartı) |
-| burada eğitilen Qwen3-0.6B (300 adım) | orijinal `load_quantized_model` ile logit'ler | — | aynı, bağıl fark 6e-7 |
-
-**Test paketi** (`python -m pytest tests/`, yalnızca MLX gerekir). `tests/fixtures/` (4.9 MB), orijinal PyTorch kodu ve Hugging Face transformers ile hesaplanmış referansları içerir. Yeniden üretmek için: `sh tests/make_fixtures.sh /path/to/LittleBit /path/to/torch-python`.
-
-Son çalıştırma: 2026-12-04, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 test geçti, 1.7 s**.
-
-| test | neyi kontrol eder | sonuç |
-|---|---|---|
-| `test_pack_roundtrip` | bit paketleme ve açma | geçti |
-| `test_kernels_against_dense` | decode ve prefill çekirdekleri, yoğun matmul'a karşı (tek sayılı boyutlar, 32'nin katı olmayan K) | geçti |
-| `test_stage2_sum_kernel` | birleşik 2. aşama çekirdeği: 1–3 dal, 1–8 token, fp32 ve bf16 girdi | geçti |
-| `test_layers_match_pytorch` | orijinal `LittleBitLinear` çıktıları: residual'lı / residual'sız, bias, 0.1 bit, ITQ; iki mod; fp32 / bf16 / fp16; 1, 7, 40 token | geçti (fp32 hata ≤ 1e-5) |
-| `test_models_match_transformers` | küçük Llama, Qwen3 ve Phi-3 LittleBit checkpoint'leri, yoğun karşılıklarının Hugging Face transformers logit'lerine karşı | geçti |
-| `test_qat_forward_and_gradients_match_pytorch` | eğitim: ileri geçiş çıktısı ve bütün gradyanlar, orijinal katmana karşı (SmoothSign ve STE) | geçti (hata ≤ 1e-6) |
-| `test_fp16_folded_balancing` | ölçekleri fp16 aralığının çok dışında olan katmanın fp16'da katlanması | geçti |
-| `test_fp16_folded_fallback_to_packed` | katlama güvenli değilken `packed` yola geçiş | geçti |
-| `test_mlx_lm_patch` | `mlx_lm.load` ile LittleBit ve normal checkpoint'lerin yüklenmesi | geçti |
-| `test_speed_decode` | `packed` decode / yoğun bf16 süresi, < 0.6 olmalı | geçti (**0.19**) |
-| `test_speed_prefill` | `packed` prefill / `folded` süresi, < 1.6 olmalı | geçti (**1.21**) |
-
-Hız testleri aynı makinedeki MLX matmul'una oran olarak ölçülür, bu yüzden her Apple GPU'da geçerlidir. Ağırlıkları her token için yeniden okuyan ya da tek threadgroup'ta çalışan bir çekirdek bu testlerde 8 kattan fazla yavaş çıkar. Metal GPU olmayan ortamlarda (ör. sanal CI makineleri) `packed` yol ve hız testleri atlanır. `.github/workflows/test.yml` test paketini GitHub Actions'ta çalıştırır.
-
-### Sınırlar
-
-- **Eğitim belleği:** 16 GB'lık bir Mac'te Qwen3-0.6B, dizi uzunluğu 2048'de sınırda (~15.7 GB), 1024'te sığar. DeepSpeed / çoklu GPU karşılığı yok.
-- **Mimariler:** OPT desteklenmiyor, çünkü mlx-lm'de yok. Gemma 2/3 mlx-lm üzerinden çalışmalı ama test edilmedi.
-- **Donanım:** Apple GPU'da (Metal) çalışır; Neural Engine kullanılmaz. iOS / iPadOS sürümü henüz yok.
-- **Dosya formatı:** `pytorch_model.bin` okunmaz; checkpoint'i önce safetensors olarak kaydedin.
-- **Prefill hızı:** `packed` modda prefill, `folded`'dan %5–20 yavaş; küçük rank'lerde fark daha büyük. Döşemeli çekirdek MLX'in kendi matmul'u kadar optimize değil.
-- **MLX'e müdahale:** `littlebit-lm`, tek süreçli çalıştırmada `mx.distributed` fonksiyonlarını çalışma anında değiştirir. Gelecekteki bir MLX sürümünde güncelleme gerekebilir.
+Entegrasyon dosyaları **CC BY-NC 4.0** (ticari olmayan kullanım) lisanslı SamsungLabs/LittleBit'ten türetildi. mlx-lm ise MIT lisanslı. Bu yüzden entegrasyon resmi mlx-lm deposuna gönderilemez; kişisel bir kopya (fork) içindir. Ayrıca mlx-lm'in katkı kuralları, kodu gönderen kişinin her satırı anlamasını, yapay zeka araçlarını kullandıysa bunu belirtmesini ve commit mesajlarını ve PR'ları kendisinin yazmasını istiyor.
 
 ---
 
-## License and citation / Lisans ve atıf
-
-This port is derived from [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) and is distributed under the same **CC BY-NC 4.0** license (non-commercial; see `LICENSE` and `NOTICE`). It is not affiliated with Samsung.
-
-Bu port [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) kodundan türetildi ve aynı **CC BY-NC 4.0** lisansıyla, ticari olmayan kullanım için dağıtılıyor (`LICENSE`, `NOTICE`). Samsung ile bir bağlantısı yok.
-
-If you use it, please cite the original papers / Kullanırsanız orijinal makaleleri kaynak gösterin:
+## Citation / Atıf
 
 ```bibtex
 @article{lee2025littlebit,

@@ -7,3 +7,4 @@ build/
 *.egg-info/
 dist/
 !tests/fixtures/**/*.safetensors
+/mlx-lm/
