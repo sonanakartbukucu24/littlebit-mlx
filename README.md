@@ -4,11 +4,11 @@
 
 This is the `main` branch: the first version of the port. Newer work is on other branches:
 - [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev): faster decode, training (QAT), `lm-eval` evaluation, fp16-safe folding, a pip package, tests without PyTorch.
-- [`mlx-lm-integration`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/mlx-lm-integration): LittleBit as a quantization method inside mlx-lm.
+- [`integration/mlx-lm`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/integration/mlx-lm): LittleBit as a quantization method inside mlx-lm.
 
 Bu, `main` dalı: portun ilk sürümü. Yeni çalışmalar diğer dallarda:
 - [`dev`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/dev): daha hızlı decode, eğitim (QAT), `lm-eval` değerlendirmesi, fp16 güvenli katlama, pip paketi, PyTorch gerektirmeyen testler.
-- [`mlx-lm-integration`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/mlx-lm-integration): LittleBit, mlx-lm içinde ayrı bir kuantizasyon yöntemi olarak.
+- [`integration/mlx-lm`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/integration/mlx-lm): LittleBit, mlx-lm içinde ayrı bir kuantizasyon yöntemi olarak.
 
 ---
 
