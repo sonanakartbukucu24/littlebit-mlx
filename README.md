@@ -109,7 +109,7 @@ Training on a Mac is for small models and for studying the method: Qwen3-0.6B ru
 
 ### Inside mlx-lm
 
-LittleBit can also run inside mlx-lm as a quantization method of its own, with an `mlx_lm.littlebit` training command. That code is on the [`mlx-lm-integration`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/mlx-lm-integration) branch, with its own README.
+LittleBit can also run inside mlx-lm as a quantization method of its own, with an `mlx_lm.littlebit` training command. That code is on the [`integration/mlx-lm`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/integration/mlx-lm) branch, with its own README.
 
 ### Benchmarks
 
@@ -302,7 +302,7 @@ Mac'te eğitim küçük modeller ve yöntemi incelemek içindir: Qwen3-0.6B ~198
 
 ### mlx-lm içinde
 
-LittleBit, mlx-lm içinde de ayrı bir kuantizasyon yöntemi olarak, `mlx_lm.littlebit` eğitim komutuyla birlikte çalışabilir. O kod, kendi README'siyle [`mlx-lm-integration`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/mlx-lm-integration) dalında.
+LittleBit, mlx-lm içinde de ayrı bir kuantizasyon yöntemi olarak, `mlx_lm.littlebit` eğitim komutuyla birlikte çalışabilir. O kod, kendi README'siyle [`integration/mlx-lm`](https://github.com/sonanakartbukucu24/littlebit-mlx/tree/integration/mlx-lm) dalında.
 
 ### Ölçümler
 
