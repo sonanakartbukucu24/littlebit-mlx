@@ -26,7 +26,7 @@ import warnings
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import MAX_M, binary_matmul, binary_matmul_tiled
+from .kernels import MAX_M, binary_matmul, binary_matmul_sum, binary_matmul_tiled
 from .packing import as_uint32, pack_signs, unpack_signs
 
 MODES = ("packed", "folded")
@@ -67,7 +67,7 @@ class LittleBitLinear(nn.Module):
 
         self.v2 = v2.astype(dtype)[:, None, :]
         self.v1u2 = v1u2.astype(mx.float32)[:, None, :]
-        self.u1 = u1.astype(mx.float32)[:, None, :]
+        self.u1 = u1.astype(mx.float32)  # (G, out)
         if bias is not None:
             self.bias = bias.astype(dtype)
 
@@ -145,7 +145,7 @@ class LittleBitLinear(nn.Module):
         Vq = unpack_signs(V_packed, self.in_features, mx.float32)  # (G, s, in)
         Uq = unpack_signs(U_packed, s, mx.float32)  # (G, out, s)
         W_in = self.v1u2.transpose(0, 2, 1) * Vq * self.v2.astype(mx.float32)
-        W_out = self.u1.transpose(0, 2, 1) * Uq
+        W_out = self.u1[:, :, None] * Uq
         if dtype == mx.float16:
             W_in, W_out = _balance_pow2(W_in, W_out)
             if max(mx.abs(W_in).max().item(), mx.abs(W_out).max().item()) > FP16_SAFE_MAX:
@@ -175,8 +175,8 @@ class LittleBitLinear(nn.Module):
     def _forward_kernel(self, x2):
         xs = x2.astype(self.dtype)[None] * self.v2  # (G, M, in)
         h = binary_matmul(xs, self.V_packed, self.in_features) * self.v1u2  # (G, M, s) f32
-        o = binary_matmul(h, self.U_packed, self.split_dim)  # (G, M, out) f32
-        return (o * self.u1).sum(axis=0)
+        # Stage 2: branches, u1 and the branch sum in one kernel (see binary_matmul_sum).
+        return binary_matmul_sum(h, self.U_packed, self.split_dim, self.u1)  # (M, out) f32
 
     def _forward_tiled(self, x2):
         # Two fused launches: scales and the branch sum happen inside the kernel.
@@ -192,7 +192,7 @@ class LittleBitLinear(nn.Module):
         )  # (G, M, s)
         return binary_matmul_tiled(
             h, self.U_packed, self.split_dim,
-            wscale=self.u1[:, 0, :], sum_branches=True, out_dtype=self.dtype,
+            wscale=self.u1, sum_branches=True, out_dtype=self.dtype,
         )  # (M, out)
 
     # ----------------------------------------------------------------- misc

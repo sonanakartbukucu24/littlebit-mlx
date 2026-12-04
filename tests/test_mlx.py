@@ -20,7 +20,7 @@ from mlx.utils import tree_flatten
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from littlebit_mlx import LittleBitLinear, load_model, pack_signs, unpack_signs, binary_matmul  # noqa: E402
-from littlebit_mlx.kernels import binary_matmul_tiled  # noqa: E402
+from littlebit_mlx.kernels import binary_matmul_sum, binary_matmul_tiled  # noqa: E402
 from littlebit_mlx.loader import _split_littlebit  # noqa: E402
 from littlebit_mlx.qat import TrainableLittleBitLinear  # noqa: E402
 
@@ -51,6 +51,22 @@ def test_kernels_against_dense():
         ref = x @ mx.where(s < 0, -1.0, 1.0).swapaxes(1, 2)
         fn = binary_matmul if M <= 8 else binary_matmul_tiled
         assert rel_err(fn(x, pack_signs(s), K), ref) < 1e-5, (G, M, N, K)
+
+
+def test_stage2_sum_kernel():
+    """Branches + per-branch output scale + branch sum in one kernel."""
+    if not METAL:
+        return
+    cases = [  # (branches, tokens, out rows, rank, input dtype)
+        (1, 1, 64, 32, mx.float32), (2, 1, 1024, 208, mx.float32), (2, 8, 300, 13, mx.float32),
+        (3, 5, 77, 200, mx.bfloat16), (2, 3, 12288, 824, mx.float32),
+    ]
+    for G, M, N, K, dt in cases:
+        x = mx.random.normal((G, M, K)).astype(dt)
+        s = mx.random.normal((G, N, K))
+        sc = mx.random.uniform(0.5, 1.5, (G, N))
+        ref = ((x.astype(mx.float32) @ mx.where(s < 0, -1.0, 1.0).swapaxes(1, 2)) * sc[:, None, :]).sum(axis=0)
+        assert rel_err(binary_matmul_sum(x, pack_signs(s), K, sc), ref) < 1e-5, (G, M, N, K, dt)
 
 
 # ----------------------------------------------- layers vs original PyTorch

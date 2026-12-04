@@ -119,13 +119,25 @@ Orijinale göre farklar: SVD kesin (`mx.linalg.svd`), `torch.svd_lowrank` gibi r
 
 | eff_bit | mod | M=1 (decode) | M=512 (prefill) | ağırlık belleği |
 |---|---|---|---|---|
-| 1.0 | packed | **124 µs** | 8.5 ms | **2.0 MiB** |
-| 1.0 | folded | 354 µs | 7.4 ms | 31.3 MiB |
-| 0.55 | packed | **86 µs** | 4.4 ms | **1.1 MiB** |
-| 0.55 | folded | 205 µs | 3.9 ms | 17.1 MiB |
-| 0.1 | packed | 50 µs | 1.1 ms | **0.2 MiB** |
-| 0.1 | folded | **40 µs** | **0.6 ms** | 2.6 MiB |
+| 1.0 | packed | **112 µs** | 7.5 ms | **2.0 MiB** |
+| 1.0 | folded | 370 µs | 6.4 ms | 31.3 MiB |
+| 0.55 | packed | **70 µs** | 4.3 ms | **1.1 MiB** |
+| 0.55 | folded | 206 µs | 3.5 ms | 17.1 MiB |
+| 0.1 | packed | **37 µs** | 1.1 ms | **0.2 MiB** |
+| 0.1 | folded | 40 µs | **0.6 ms** | 2.6 MiB |
 | — | yoğun bf16 | 353 µs | 6.3 ms | 32 MiB |
+
+### Decode, Qwen3-8B boyutları (36 katman, 0.55 bit, residual)
+
+Rastgele ağırlıklı, gerçek checkpoint'le aynı boyutlarda bir model; aynı betik, 3 ölçümün ortancası. Decode hızı yalnızca boyutlara bağlıdır.
+
+| | 16-bit head | 4-bit head |
+|---|---|---|
+| Önceki sürüm | 30.2 tok/s | 40.2 tok/s |
+| **Şimdiki** | **32.5 tok/s** | **45.6 tok/s** |
+| `byOm1f` v0.4.0 (aynı betik) | 31.9 tok/s | 45.2 tok/s |
+
+2. aşama (U çarpımı) LittleBit rank'i üzerinden çalışır, yani satır başına yalnızca 7-26 paketli kelime okur. Önceki sürüm her dal için ayrı SIMD grubu açıyor, sonra `× u1` ve dal toplamını ayrı işlemlerle yapıyordu: grup başına iş çok azdı. Şimdi bir SIMD grubu satırının bütün dallarını hesaplıyor, `u1` ile çarpıp topluyor (`binary_matmul_sum`; fikir `byOm1f` dalından). Döngüler tam açılıyor (`UNROLL`); açılmadığında akümülatörler registerdan taşıyor ve kazancın çoğu kayboluyordu.
 
 ## Doğrulama
 
@@ -157,7 +169,7 @@ Metal GPU yoksa (ör. sanal CI makineleri) testler `packed` yolu ve hız ölçü
 
 | Model | Veri | MLX (bu port) | Orijinal PyTorch `eval.py` | Decode | Bellek |
 |---|---|---|---|---|---|
-| [LittleBitLLM/littlebit-qwen3-8b-0.55bpw](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw) | WikiText-2 | 24.489 | 24.475 | 29.5 tok/s | 3.0 GB |
+| [LittleBitLLM/littlebit-qwen3-8b-0.55bpw](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw) | WikiText-2 | 24.489 | 24.475 | 29.5 tok/s (önceki sürüm; şimdi ~32.5, bkz. Ölçümler) | 3.0 GB |
 | aynı | C4 | 32.091 | 32.098 | | |
 | aynı | ARC-Easy acc / acc_norm (2376 soru, `littlebit-lm evaluate`) | 0.444024 / 0.406987 | 0.444024 / 0.406987 | | |
 | [DaddyDevam/littlebit-qwen3-0.6b](https://huggingface.co/DaddyDevam/littlebit-qwen3-0.6b) | WikiText-2 | 36.13 | 36.18 (model kartı) | 106 tok/s | 0.38 GB |
@@ -177,7 +189,7 @@ Orijinal LittleBit'te yok. Embedding ve `lm_head` 16-bit kalıyor ve büyük mod
 
 | Model | PPL (16-bit → 4-bit head) | Decode | Ağırlık belleği |
 |---|---|---|---|
-| Qwen3-8B (40 pencere) | 22.90 → 23.36 (+%2.0) | 29.5 → 37.7 tok/s | 2.98 → 1.19 GB |
+| Qwen3-8B (40 pencere) | 22.90 → 23.36 (+%2.0) | 29.5 → 37.7 tok/s (önceki sürüm; şimdi 32.5 → 45.6) | 2.98 → 1.19 GB |
 | Qwen3-0.6B | 36.13 → 36.74 (+%1.7) | 106 → 104 tok/s | 0.35 → 0.12 GB |
 
 ## Sınırlar

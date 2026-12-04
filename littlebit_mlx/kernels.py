@@ -17,6 +17,11 @@ import mlx.core as mx
 
 MAX_M = 8  # largest row count handled by the kernel; above it the dense path is faster
 
+# Full unrolling keeps acc[] / total[] in registers; without it they spill.
+_UNROLL_HEADER = """
+#define UNROLL _Pragma("clang loop unroll(full)")
+"""
+
 _SOURCE = r"""
     const uint n = thread_position_in_grid.x / 32;
     const uint lane = thread_position_in_grid.x % 32;
@@ -26,7 +31,7 @@ _SOURCE = r"""
     }
 
     float acc[M];
-    for (int m = 0; m < M; ++m) {
+    UNROLL for (int m = 0; m < M; ++m) {
         acc[m] = 0.0f;
     }
 
@@ -42,7 +47,7 @@ _SOURCE = r"""
         float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
         float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
         uint k = wi * 32 + lane;
-        for (int m = 0; m < M; ++m) {
+        UNROLL for (int m = 0; m < M; ++m) {
             const device T* xm = xg + (size_t)m * K + k;
             acc[m] += s0 * float(xm[0]) + s1 * float(xm[32]) + s2 * float(xm[64]) + s3 * float(xm[96]);
         }
@@ -52,13 +57,13 @@ _SOURCE = r"""
         uint k = wi * 32 + lane;
         if (k < K) {
             float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
-            for (int m = 0; m < M; ++m) {
+            UNROLL for (int m = 0; m < M; ++m) {
                 acc[m] += s * float(xg[(size_t)m * K + k]);
             }
         }
     }
 
-    for (int m = 0; m < M; ++m) {
+    UNROLL for (int m = 0; m < M; ++m) {
         float r = simd_sum(acc[m]);
         if (lane == 0) {
             out[((size_t)g * M + m) * N + n] = r;
@@ -77,6 +82,7 @@ def _kernel():
             input_names=["x", "w"],
             output_names=["out"],
             source=_SOURCE,
+            header=_UNROLL_HEADER,
         )
     return _KERNEL
 
@@ -97,6 +103,114 @@ def binary_matmul(x: mx.array, w_packed: mx.array, k: int) -> mx.array:
         grid=(32 * N, G, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(G, M, N)],
+        output_dtypes=[mx.float32],
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Decode stage 2: all branches of a row in one SIMD group
+#
+# Stage 2 multiplies by U, whose inner dimension is the LittleBit rank (a few
+# hundred), so each output row is only 7-26 packed words. With one SIMD group
+# per (branch, row), as binary_matmul does, every group does very little work
+# and the fixed per-group costs dominate. Here one SIMD group walks the G
+# branches of its row and applies the per-branch scale u1 itself, so the
+# branch sum and the scale need no separate passes either.
+#
+#     out[m, n] = sum_g wscale[g, n] * sum_k x[g, m, k] * S[g, n, k]
+#
+# On Qwen3-8B shapes this stage is 15-20% faster than binary_matmul + scale +
+# sum. Idea from the byOm1f branch (mlx_littlebit.kernels.binary_matmul_sum).
+# ---------------------------------------------------------------------------
+
+_SUM_SOURCE = r"""
+    const uint n = thread_position_in_grid.x / 32;
+    const uint lane = thread_position_in_grid.x % 32;
+    if (n >= N) {
+        return;
+    }
+
+    float total[M];
+    UNROLL for (int m = 0; m < M; ++m) {
+        total[m] = 0.0f;
+    }
+
+    UNROLL for (uint g = 0; g < G; ++g) {
+        const device uint* wrow = w + ((size_t)g * N + n) * KW;
+        const device T* xg = x + (size_t)g * M * K;
+
+        float acc[M];
+        UNROLL for (int m = 0; m < M; ++m) {
+            acc[m] = 0.0f;
+        }
+        uint wi = 0;
+        for (; (wi + 4) * 32 <= K; wi += 4) {
+            uint b0 = wrow[wi], b1 = wrow[wi + 1], b2 = wrow[wi + 2], b3 = wrow[wi + 3];
+            float s0 = ((b0 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s1 = ((b1 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s2 = ((b2 >> lane) & 1u) ? -1.0f : 1.0f;
+            float s3 = ((b3 >> lane) & 1u) ? -1.0f : 1.0f;
+            uint k = wi * 32 + lane;
+            UNROLL for (int m = 0; m < M; ++m) {
+                const device T* xm = xg + (size_t)m * K + k;
+                acc[m] += s0 * float(xm[0]) + s1 * float(xm[32]) + s2 * float(xm[64]) + s3 * float(xm[96]);
+            }
+        }
+        for (; wi < KW; ++wi) {
+            uint k = wi * 32 + lane;
+            if (k < K) {
+                float s = ((wrow[wi] >> lane) & 1u) ? -1.0f : 1.0f;
+                UNROLL for (int m = 0; m < M; ++m) {
+                    acc[m] += s * float(xg[(size_t)m * K + k]);
+                }
+            }
+        }
+        const float sc = float(wscale[(size_t)g * N + n]);
+        UNROLL for (int m = 0; m < M; ++m) {
+            total[m] += simd_sum(acc[m]) * sc;
+        }
+    }
+
+    if (lane == 0) {
+        UNROLL for (int m = 0; m < M; ++m) {
+            out[(size_t)m * N + n] = total[m];
+        }
+    }
+"""
+
+_SUM_KERNEL = None
+
+
+def _sum_kernel():
+    global _SUM_KERNEL
+    if _SUM_KERNEL is None:
+        _SUM_KERNEL = mx.fast.metal_kernel(
+            name="littlebit_binary_matmul_sum",
+            input_names=["x", "w", "wscale"],
+            output_names=["out"],
+            source=_SUM_SOURCE,
+            header=_UNROLL_HEADER,
+        )
+    return _SUM_KERNEL
+
+
+def binary_matmul_sum(x: mx.array, w_packed: mx.array, k: int, wscale: mx.array) -> mx.array:
+    """sum_g (x[g] @ S[g]^T) * wscale[g]: x (G, M, K), w_packed (G, N, ceil(K/32)), wscale (G, N) -> (M, N) float32."""
+    G, M, K = x.shape
+    if K != k:
+        raise ValueError(f"x has {K} columns, packed weight expects {k}")
+    if M > MAX_M:
+        raise ValueError(f"binary_matmul_sum handles at most {MAX_M} rows, got {M}")
+    Gw, N, KW = w_packed.shape
+    if Gw != G or KW != (K + 31) // 32 or wscale.shape != (G, N):
+        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}, wscale {wscale.shape}")
+    (out,) = _sum_kernel()(
+        inputs=[x, w_packed, wscale],
+        template=[("T", x.dtype), ("M", M), ("N", N), ("K", K), ("KW", KW), ("G", G)],
+        grid=(32 * N, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(M, N)],
         output_dtypes=[mx.float32],
     )
     return out
