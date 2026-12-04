@@ -94,7 +94,7 @@ def main(argv=None) -> None:
     parser.add_argument(
         "--packed",
         action="store_true",
-        help="Force packed Metal mode (MLX_LITTLEBIT_PACKED=1)",
+        help="Use packed Metal mode (the default; kept for compatibility)",
     )
     parser.add_argument(
         "--head-bits",

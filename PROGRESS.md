@@ -1,6 +1,6 @@
 # PROGRESS — mlx-littlebit
 
-Son güncelleme: 2026-12-03
+Son güncelleme: 2026-12-04
 
 ## Nerede çalışıyoruz
 
@@ -33,7 +33,7 @@ y = u1 · ( ( (x·v2) @ Vᵀ) · (v1·u2) ) @ Uᵀ  (+ residual çifti)
 | `mlx_littlebit/binary.py` | `pack_binary` / `unpack_binary` (int32, 32 değer/kelime, LSB‑first; referans packer ile birebir) |
 | `mlx_littlebit/kernels.py` | Decode için SIMD-group GEMV (`binary_matmul`, `M <= 8`, çıktı satırı başına tam paralel), prefill için 64×64 `simdgroup_matrix` tiled GEMM (`binary_matmul_tiled`, ölçekler + branch toplamı kernel içinde). Tasarım `littlebit_mlx` portundan uyarlanmıştır (CC BY-NC 4.0 atıfı dosyada). |
 | `mlx_littlebit/layer.py` | `LittleBitLinear`, `fold_factors` / `fold_littlebit` (`safe_fp16` dahil), `LittleBitPackedLinear` (G=1/2 dallı stacked `uint32` paketli depolama), `FusedLittleBitPackedLinear` |
-| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; `fold=True` dense / `fold=False` packed mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_littlebit_model()` |
+| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; varsayılan `fold=False` packed / `fold=True` dense mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_littlebit_model()` |
 | `mlx_littlebit/patch.py` | `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear`, `mlx_lm.utils.load_model` yaması, `MLX_LITTLEBIT_AUTO_PATCH=1` & `.pth` yardımcısı |
 | `mlx_littlebit/convert.py` | LittleBit → dense MLX safetensors (`--tie-embeddings` ve bellek optimizasyonlu), CLI |
 | `mlx_littlebit/benchmark.py` | Folded vs packed benchmark CLI (load, RAM, prefill/decode tok/s) |
@@ -42,9 +42,10 @@ y = u1 · ( ( (x·v2) @ Vᵀ) · (v1·u2) ) @ Uᵀ  (+ residual çifti)
 | `scripts/run_real_model.py`, `scripts/probe_real_model.py` | Gerçek checkpoint çalıştırma, bellek/hız ölçümü ve PPL/prompt testi |
 | `README.md`, `pyproject.toml`, `LICENSE`, `.github/workflows/ci.yml` | Dokümantasyon, `0.2.0` paketleme/CLI girişleri, MIT + CC BY-NC 4.0 atıfı, GitHub Actions CI |
 
-Mod seçimi:
-- Varsayılan: `fold=True` (dense bf16 `W_in`/`W_out`).
-- Paketli: `load_littlebit_model(..., fold=False)` veya `MLX_LITTLEBIT_PACKED=1`.
+Mod seçimi (v0.5'ten itibaren):
+- Varsayılan: **packed** (`fold=False`, 2.98 GB); Metal kerneller.
+- Folded: `load_littlebit_model(..., fold=True)` veya `MLX_LITTLEBIT_PACKED=0`
+  (dense bf16 `W_in`/`W_out`, 9.91 GB).
 - Gelişmiş kullanım: `import mlx_littlebit; mlx_littlebit.patch()` sonrası
   normal `mlx_lm.load(...)` / `mlx_lm.generate(...)`.
 
@@ -56,7 +57,7 @@ Mod seçimi:
 - Gerçek model: [`LittleBitLLM/littlebit-qwen3-8b-0.55bpw`](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw)
   (Qwen3‑8B, LittleBit‑2, 0.55 bpw, residual, 252 quantized linear):
 
-| | Folded (dense bf16) | Packed (Metal) | Packed + 8-bit head | Packed + 4-bit head |
+| | Folded (dense bf16) | Packed (Metal, varsayılan) | Packed + 8-bit head | Packed + 4-bit head |
 |---|---:|---:|---:|---:|
 | RAM | 9.91 GB | 2.98 GB | **1.81 GB** | **1.19 GB** |
 | Yükleme | 5.1 s | 1.9 s | **0.6 s** | **0.6 s** |
@@ -78,11 +79,11 @@ Mod seçimi:
 # testler
 python tests/run_tests.py
 
-# gerçek model (folded)
+# gerçek model (packed Metal, varsayılan)
 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 
-# gerçek model (packed Metal)
-MLX_LITTLEBIT_PACKED=1 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
+# gerçek model (folded dense bf16)
+MLX_LITTLEBIT_PACKED=0 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 
 # PPL + prompt probe
 python scripts/probe_real_model.py models/qwen3-8b-littlebit
@@ -106,8 +107,9 @@ print(generate(model, tok, prompt="The capital of France is", max_tokens=32))
 2. **Gerçek model kapsamı:** HF'de bilinen tek gerçek LittleBit safetensors
    checkpoint'i bu 8B; `littlebit-qwen3-4b-*` repoları normal MLX‑4bit/GGUF,
    LittleBit formatı değil.
-3. **Bellek seçimi otomatik değil:** `fold` varsayılan `True`; paketli mod
-   (`MLX_LITTLEBIT_PACKED=1` / `fold=False`) opt‑in.
+3. **Bellek seçimi:** v0.5'ten itibaren varsayılan **packed** (`fold=False`,
+   2.98 GB). Folded dense mod (`fold=True` / `MLX_LITTLEBIT_PACKED=0`,
+   9.91 GB) opt-in.
 4. **Doğrulama durumu:** `python tests/run_tests.py` tüm testleri geçiyor
    (decode + tiled kernel, residual, folded/packed uçtan uca, fused QKV,
    convert). Gerçek 8B modelde benchmark ve perplexity çalıştırıldı; sonuçlar
@@ -129,7 +131,8 @@ Tüm öncelikli yapılacaklar uygulandı:
 9. **Dense dönüşüm bellek optimizasyonu (`mlx_littlebit/convert.py`):** `--tie-embeddings` ile `lm_head.weight` düşürme ve katman katman `gc.collect()`.
 10. **Prefill unpack cache kaldırıldı:** Tiled GEMM prefill'i folded'a yaklaştırdığı için `cache_unpacked` / `MLX_LITTLEBIT_UNPACK_CACHE` / `clear_cache()` gereksiz kaldı ve 10 GB'a çıkan bellek tepesini önlüyor.
 11. **Decode GEMV'de ölçek/bias/branch füzyonu (`mlx_littlebit/kernels.py`):** `v1·u2` çıkış ölçeği stage 1 epiloğunda, `u1` + main/residual toplamı + bias stage 2'de hesaplanıyor; katman başına ~6 launch 3'e indi. Input ölçeği `x·v2` bilerek dışarıda bırakıldı: stage 1'e gömmek her latent satır için çarpımı tekrarladığından 8B'de ~%30 daha yavaştı (42 → 55 tok/s farkı).
-12. **Opsiyonel head quantization (`loading.py`):** LittleBit embedding/lm_head'i 16-bit bırakıyor; 8B'de 2.5 GB'ı bunlar oluşturuyor. `head_bits=8` (≈kayıpsız, +~30% decode) veya `head_bits=4` (+~50% decode, PPL +2.3%) ile `nn.Embedding`/`lm_head` mlx-lm group quantization'a çevriliyor. `MLX_LITTLEBIT_HEAD_BITS` env ve `--head-bits` CLI.
+12. **Varsayılan mod packed (v0.5):** `_default_fold` artık `fold=False` döndürüyor; 8B varsayılan çalıştırma 9.91 GB yerine **2.98 GB** yüklüyor ve ~36.5 tok/s decode veriyor. Folded dense mod `fold=True` veya `MLX_LITTLEBIT_PACKED=0` ile opt-in. `benchmark --mode auto` da yeni varsayılana uyuyor.
+13. **Opsiyonel head quantization (`loading.py`):** LittleBit embedding/lm_head'i 16-bit bırakıyor; 8B'de 2.5 GB'ı bunlar oluşturuyor. `head_bits=8` (≈kayıpsız, +~30% decode) veya `head_bits=4` (+~50% decode, PPL +2.3%) ile `nn.Embedding`/`lm_head` mlx-lm group quantization'a çevriliyor. `MLX_LITTLEBIT_HEAD_BITS` env ve `--head-bits` CLI.
 
 ## Denenip reddedilen optimizasyonlar (2026-12-04)
 

@@ -389,11 +389,13 @@ def _block_diag(mats: List[mx.array]) -> mx.array:
 
 
 def _default_fold(fold: Optional[bool]) -> bool:
+    """Packed is the default; ``MLX_LITTLEBIT_PACKED=0`` opts into folded."""
     if fold is not None:
         return fold
-    return os.environ.get("MLX_LITTLEBIT_PACKED", "").lower() not in (
-        "1", "true", "yes"
-    )
+    packed = os.environ.get("MLX_LITTLEBIT_PACKED")
+    if packed is None:
+        return False
+    return packed.lower() not in ("1", "true", "yes")
 
 
 def prepare_littlebit_model(
@@ -410,9 +412,10 @@ def prepare_littlebit_model(
     Args:
         model: Instantiated mlx-lm model.
         weights: Checkpoint tensors (mutated).
-        fold: If ``True`` (default) fold the factors into dense ``W_in`` /
-            ``W_out`` matrices. If ``False`` keep the binary factors packed and
-            evaluate them with the Metal kernel (much lower memory, slower).
+        fold: If ``False`` (default) keep the binary factors packed and
+            evaluate them with the Metal kernels -- much lower memory and
+            faster decode. If ``True`` fold the factors into dense ``W_in`` /
+            ``W_out`` matrices (identical math, ~3x the memory).
 
     Returns:
         ``(model, weights, info)`` where ``info`` describes what was converted.
@@ -614,8 +617,9 @@ def load_littlebit_model(
     """Load a local LittleBit checkpoint as an mlx-lm model.
 
     Mirrors :func:`mlx_lm.utils.load_model` but understands the LittleBit
-    packed weight layout.  Set ``fold=False`` (or ``MLX_LITTLEBIT_PACKED=1``)
-    to keep the binary factors packed and evaluate them with the Metal kernel.
+    packed weight layout.  The binary factors stay packed by default and are
+    evaluated with the Metal kernels; pass ``fold=True`` (or
+    ``MLX_LITTLEBIT_PACKED=0``) to fold them into dense matrices instead.
 
     LittleBit leaves the token embeddings and ``lm_head`` dense (16-bit).  On a
     large-vocabulary model they make up most of the decode bandwidth, so
