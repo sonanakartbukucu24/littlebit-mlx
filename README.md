@@ -18,8 +18,9 @@ This package adds that layer type to the MLX Python stack and teaches
 > Scope: this is a **Python‑level MLX extension** (`mlx.core` ops, a custom
 > `mx.fast.metal_kernel`, and an mlx‑lm loader hook). It does not add a new
 > built‑in C++ quantization mode to `libmlx`, but packed mode does execute the
-> matmul directly on the packed bits in Metal. Folding matches the reference
-> inference path (`fold_for_inference`, the default `fold=True`).
+> matmul directly on the packed bits in Metal. Packed mode is the default;
+> folding is available with `fold=True` (or `MLX_LITTLEBIT_PACKED=0`) and
+> matches the reference `fold_for_inference` path.
 
 ## Install
 
@@ -89,9 +90,10 @@ binary = mlx_littlebit.unpack_binary(packed, [1, 4])             # float32 {-1, 
 
 ## Packed mode: Metal kernels on the bits
 
-By default the loader folds the factors into dense `W_in`/`W_out`. For minimum
-memory, enable the packed path: the binary factors stay bit-packed and are
-evaluated directly by two Metal kernels (`mlx_littlebit/kernels.py`):
+**Packed is the default** (v0.5): the binary factors stay bit-packed and are
+evaluated directly by two Metal kernels (`mlx_littlebit/kernels.py`). This uses
+~3× less memory than folding and is faster at decode. Folding into dense
+`W_in`/`W_out` remains available with `fold=True` / `MLX_LITTLEBIT_PACKED=0`.
 
 * **Decode** (`M ≤ 8` rows): one SIMD group per output row, fully parallel over
   the output dimension, with 4-word unrolled bit extraction and fp32
@@ -102,15 +104,20 @@ evaluated directly by two Metal kernels (`mlx_littlebit/kernels.py`):
   are fused into the two launches. No dense copy of the weights is ever made.
 
 ```bash
-MLX_LITTLEBIT_PACKED=1 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
+# packed (default)
+python scripts/run_real_model.py models/qwen3-8b-littlebit 16
+
+# folded dense bf16 (~10 GB)
+MLX_LITTLEBIT_PACKED=0 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 ```
 
 ```python
 from mlx_littlebit import load_littlebit_model
-model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=False)
+model, config = load_littlebit_model("path/to/littlebit-checkpoint")          # packed
+model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=True)  # folded
 ```
 
-| 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal) | Packed + 8-bit head | Packed + 4-bit head |
+| 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal, default) | Packed + 8-bit head | Packed + 4-bit head |
 |---|---:|---:|---:|---:|
 | Resident memory | 9.91 GB | 2.98 GB | **1.81 GB** | **1.19 GB** |
 | Load time | 5.1 s | 1.9 s | **0.6 s** | **0.6 s** |
@@ -132,7 +139,7 @@ MLX_LITTLEBIT_HEAD_BITS=8 python -m mlx_littlebit.benchmark models/qwen3-8b-litt
 python -m mlx_littlebit.benchmark models/qwen3-8b-littlebit --mode packed --head-bits 4
 ```
 
-Same via the loader: `load_littlebit_model(path, fold=False, head_bits=8)`.
+Same via the loader: `load_littlebit_model(path, head_bits=8)` (packed default).
 Prefill stays within ~10% of the folded bf16 path while using a third of the
 memory.
 
@@ -170,19 +177,19 @@ Apple Silicon machine:
 python scripts/run_real_model.py models/qwen3-8b-littlebit 16
 ```
 
-| Metric (folded default) | Result |
+| Metric (packed default) | Result |
 |---|---|
-| Load time | ~5 s |
+| Load time | ~1.9 s |
 | Converted layers | 252 LittleBit layers |
-| Resident model memory | 9.91 GB (bf16 folded) |
-| Decode speed | ~10 tok/s |
-| Perplexity on a 138-token passage | **13.51** (random ≈ vocab size, 151936) |
+| Resident model memory | 2.98 GB |
+| Decode speed | ~36.5 tok/s |
+| Perplexity on a 138-token passage | **13.55** (random ≈ vocab size, 151936) |
 | Raw completion | fluent English |
 
-Packed mode runs at 2.98 GB / ~36.5 tok/s decode with essentially the same
-perplexity (13.55, a 0.3% difference from bf16 rounding in the tiled GEMM).
-With 8-bit head quantization it reaches ~47.5 tok/s at 1.81 GB; with 4-bit
-heads ~55 tok/s at 1.19 GB (README-corpus PPL 156.32 → 159.96, +2.3%).
+Folded mode (`fold=True` / `MLX_LITTLEBIT_PACKED=0`) uses 9.91 GB and runs at
+~10 tok/s with the same 13.51 perplexity. With head quantization, packed mode
+reaches ~47.5 tok/s at 1.81 GB (8-bit) or ~55 tok/s at 1.19 GB (4-bit;
+README-corpus PPL 156.32 → 159.96, +2.3%).
 
 The checkpoint is an early 0.5-epoch distillation (model card: WikiText-2 PPL
 24.48, ARC-Easy 44.4 vs 83.5 for the FP base), so its factual accuracy is
@@ -198,10 +205,10 @@ for `<path>.U_packed` / `<path>.V_packed` (plus `*_shape` metadata) and the
 scale vectors `u1, u2, v1, v2`. When found it
 
 1. unpacks the `{-1,+1}` latent factors (`int32`/`uint32`, 32 values/word, LSB first),
-2. folds the scales into `W_in` and `W_out` (stacking the optional residual
-   pair along the hidden dimension, which makes `main + residual` one pair of
-   matmuls), — or, with `fold=False`, keeps the packed factors and builds a
-   `LittleBitPackedLinear` evaluated by the Metal kernel,
+2. by default keeps the packed factors and builds a `LittleBitPackedLinear`
+   evaluated by the Metal kernels; with `fold=True` it instead folds the
+   scales into `W_in`/`W_out` (stacking the optional residual pair along the
+   hidden dimension, which makes `main + residual` one pair of matmuls),
 3. replaces the module and loads the remaining tensors (embeddings, norms,
    `lm_head`, biases) as usual.
 
@@ -215,10 +222,11 @@ e.g. **Llama 2/3, Qwen2.5/Qwen3, Gemma 2/3**. The legacy unpacked format
 * **Memory**: folded `W_in`/`W_out` are dense `(hidden, in)` / `(out, hidden)`
   matrices. At very low bit budgets (0.1–0.5 bpw) `hidden = split_dim` is small,
   so this is far smaller than the dense model; at ~1 bpw it approaches the
-  dense parameter count, same as the reference `fold=True` path. Use packed mode
-  (`fold=False` / `MLX_LITTLEBIT_PACKED=1`) to keep the bits and run the Metal
-  kernel instead — on the 8B checkpoint that is 2.97 GB instead of 9.91 GB and
-  also faster here, since decode is memory-bandwidth-bound.
+  dense parameter count, same as the reference `fold_for_inference` path.
+  Packed mode is the default (`fold=False`); on the 8B checkpoint it is 2.98 GB
+  instead of 9.91 GB and also faster at decode, since decode is
+  memory-bandwidth-bound. Pass `fold=True` when you explicitly want dense
+  folded weights.
 * **Kernel scope**: decode uses a per-output-row SIMD-group GEMV (fully
   parallel over the output dimension); prefill uses a 64×64 tiled
   `simdgroup_matrix` GEMM that reuses each unpacked weight word across 64

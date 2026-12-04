@@ -220,7 +220,7 @@ def test_end_to_end_load():
         lb.patch()
         from mlx_lm.utils import load_model
 
-        model, config = load_model(root)
+        model, config = load_model(root, fold=True)
         assert config["littlebit"]["converted_layers"] == nq, (
             config["littlebit"]["converted_layers"], nq)
 

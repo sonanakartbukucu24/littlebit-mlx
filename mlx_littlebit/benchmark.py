@@ -204,9 +204,9 @@ def main(argv=None) -> None:
         os.environ["MLX_LITTLEBIT_HEAD_BITS"] = str(args.head_bits)
 
     if args.mode == "auto":
-        env_packed = os.environ.get("MLX_LITTLEBIT_PACKED", "").lower() in (
-            "1", "true", "yes"
-        )
+        env = os.environ.get("MLX_LITTLEBIT_PACKED")
+        # Packed is the library default when the env var is unset.
+        env_packed = True if env is None else env.lower() in ("1", "true", "yes")
         modes = [env_packed]
     elif args.mode == "folded":
         modes = [False]
