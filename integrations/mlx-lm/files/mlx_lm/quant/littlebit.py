@@ -88,6 +88,19 @@ def eff_bits(in_f, out_f, s, residual):
 
 
 def _svd(x):
+    """Thin SVD: U (m, k), S (k,), Vt (k, n) with k = min(m, n).
+
+    The SVD of the small QR factor gives the same singular triplets as the
+    full SVD, without the (m, m) or (n, n) factor that mx.linalg.svd returns.
+    """
+    m, n = x.shape
+    if m > n:
+        Q, R = mx.linalg.qr(x, stream=mx.cpu)
+        Ur, S, Vt = mx.linalg.svd(R, stream=mx.cpu)
+        return Q @ Ur, S, Vt
+    if m < n:
+        U, S, Vt = _svd(x.T)
+        return Vt.T, S, U.T
     return mx.linalg.svd(x, stream=mx.cpu)
 
 

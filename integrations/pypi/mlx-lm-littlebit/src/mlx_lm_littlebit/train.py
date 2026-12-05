@@ -88,14 +88,66 @@ def eff_bits(in_f, out_f, s, residual):
 
 
 def _svd(x):
+    """Thin SVD: U (m, k), S (k,), Vt (k, n) with k = min(m, n).
+
+    The SVD of the small QR factor gives the same singular triplets as the
+    full SVD, without the (m, m) or (n, n) factor that mx.linalg.svd returns.
+    """
+    m, n = x.shape
+    if m > n:
+        Q, R = mx.linalg.qr(x, stream=mx.cpu)
+        Ur, S, Vt = mx.linalg.svd(R, stream=mx.cpu)
+        return Q @ Ur, S, Vt
+    if m < n:
+        U, S, Vt = _svd(x.T)
+        return Vt.T, S, U.T
     return mx.linalg.svd(x, stream=mx.cpu)
 
 
+def randomized_svd(W, k, oversample=16, n_iter=2, key=None):
+    """Top-k singular triplets of W by randomized range finding (Halko et al. 2011).
+
+    The products with W run on the GPU; only (n, k + oversample) QR factors
+    and a (k + oversample)-square SVD run on the CPU.
+    """
+    m, n = W.shape
+    l = min(k + oversample, m, n)
+    Y = W @ mx.random.normal((n, l), key=key)
+    for _ in range(n_iter):  # power iterations sharpen the spectrum
+        Q, _ = mx.linalg.qr(Y, stream=mx.cpu)
+        Q, _ = mx.linalg.qr(W.T @ Q, stream=mx.cpu)
+        Y = W @ Q
+    Q, _ = mx.linalg.qr(Y, stream=mx.cpu)
+    Ub, S, Vt = _svd(Q.T @ W)
+    return (Q @ Ub)[:, :k], S[:k], Vt[:k]
+
+
+def _polar(A, n_iter=15):
+    """Orthogonal polar factor of a square A by Newton-Schulz iterations, on the GPU."""
+    Y = A / mx.linalg.norm(A)
+    I3 = 3.0 * mx.eye(A.shape[0], dtype=A.dtype)
+    for _ in range(n_iter):
+        Y = 0.5 * Y @ (I3 - Y.T @ Y)
+    return Y
+
+
 def itq_rotation(X, n_iter, key=None):
-    """Rotation R that brings X @ R near the corners of the binary hypercube."""
+    """Rotation R that brings X @ R near the corners of the binary hypercube.
+
+    Each ITQ step solves an orthogonal Procrustes problem: R is the polar
+    factor of (sign(X R)^T X)^T. Newton-Schulz iterations compute it on the
+    GPU, without a CPU SVD per step; if they have not converged (the result
+    is not orthogonal), the SVD path of the PyTorch code is used instead.
+    """
     d = X.shape[1]
     Q, Rq = mx.linalg.qr(mx.random.normal((d, d), key=key), stream=mx.cpu)
-    R = Q * mx.sign(mx.diagonal(Rq))[None, :]
+    R0 = Q * mx.sign(mx.diagonal(Rq))[None, :]
+    R = R0
+    for _ in range(n_iter):
+        R = _polar((mx.sign(X @ R).T @ X).T)
+    if mx.abs(R.T @ R - mx.eye(d)).max().item() < 1e-4:
+        return R
+    R = R0
     for _ in range(n_iter):
         Up, _, Vtp = _svd(mx.sign(X @ R).T @ X)
         R = Vtp.T @ Up.T
@@ -113,11 +165,22 @@ def rank_one(X):
     return u, v
 
 
-def decompose(W, s, use_itq=False, itq_n_iter=50, key=None):
-    """W (out, in) -> U, V, u1, u2, v1, v2."""
+def decompose(W, s, use_itq=False, itq_n_iter=50, key=None, svd="full"):
+    """W (out, in) -> U, V, u1, u2, v1, v2.
+
+    ``svd="randomized"`` computes only the top ``s`` singular triplets of W
+    (faster on large layers, slightly less exact); ``"full"`` is the exact
+    SVD of the PyTorch code.
+    """
     if s > min(W.shape):
         raise ValueError(f"Rank {s} is larger than the weight {W.shape} allows")
-    Ut, S, Vt = _svd(W)
+    if svd == "randomized":
+        k_svd, key = mx.random.split(key) if key is not None else (None, None)
+        Ut, S, Vt = randomized_svd(W, s, key=k_svd)
+    elif svd == "full":
+        Ut, S, Vt = _svd(W)
+    else:
+        raise ValueError(f"svd must be 'full' or 'randomized', not {svd!r}")
     sq = mx.sqrt(S[:s])
     U, V = Ut[:, :s] * sq, sq[:, None] * Vt[:s]
     if use_itq:
@@ -145,6 +208,7 @@ class TrainableLittleBitLinear(nn.Module):
         self.residual = residual
         self.quant_func = quant_func
         self.eff_bit_target = eff_bit
+        self.compute_dtype = None  # None: the dtype of the input
         shapes = {"U": (out_f, s), "V": (s, in_f), "u1": (1, out_f), "u2": (1, s), "v1": (1, s), "v2": (1, in_f)}
         for sfx in self._suffixes():
             for n in _NAMES:
@@ -156,32 +220,54 @@ class TrainableLittleBitLinear(nn.Module):
         return ("", "_R") if self.residual else ("",)
 
     def _branch(self, x, sfx):
+        """One factor pair applied to x, scaling the activations (reference form)."""
+        q, dt = QUANT_FUNCS[self.quant_func], x.dtype
+        Vq = q(self["V" + sfx]).astype(dt)
+        Uq = q(self["U" + sfx]).astype(dt)
+        h = ((x * self["v2" + sfx].astype(dt)) @ Vq.T) * (self["v1" + sfx] * self["u2" + sfx]).astype(dt)
+        return (h @ Uq.T) * self["u1" + sfx].astype(dt)
+
+    def folded_factors(self, dtype):
+        """W_in (b*s, in) and W_out (out, b*s) with the scales in them, b = 1 or 2 pairs.
+
+        y = x @ W_in.T @ W_out.T is the layer: the main and residual pairs
+        become one pair of matmuls, and the scales cost one product over
+        the factors instead of three over the activations.
+        """
         q = QUANT_FUNCS[self.quant_func]
-        Vq = q(self["V" + sfx]).astype(x.dtype)
-        Uq = q(self["U" + sfx]).astype(x.dtype)
-        h = ((x * self["v2" + sfx]) @ Vq.T) * (self["v1" + sfx] * self["u2" + sfx])
-        return (h @ Uq.T) * self["u1" + sfx]
+        W_in, W_out = [], []
+        for sfx in self._suffixes():
+            mid = (self["v1" + sfx] * self["u2" + sfx]).astype(dtype).T  # (s, 1)
+            W_in.append(q(self["V" + sfx]).astype(dtype) * self["v2" + sfx].astype(dtype) * mid)
+            W_out.append(q(self["U" + sfx]).astype(dtype) * self["u1" + sfx].astype(dtype).T)
+        if len(W_in) == 1:
+            return W_in[0], W_out[0]
+        return mx.concatenate(W_in, axis=0), mx.concatenate(W_out, axis=1)
 
     def __call__(self, x):
-        y = self._branch(x, "")
-        if self.residual:
-            y = y + self._branch(x, "_R")
+        # Mixed precision: the parameters stay in their own dtype (float32 for
+        # training); the products run in compute_dtype (bfloat16 for mlx-lm
+        # models), even when a float32 norm weight has promoted x.
+        if self.compute_dtype is not None:
+            x = x.astype(self.compute_dtype)
+        W_in, W_out = self.folded_factors(x.dtype)
+        y = (x @ W_in.T) @ W_out.T
         if "bias" in self:
-            y = y + self.bias
+            y = y + self.bias.astype(y.dtype)
         return y
 
     @classmethod
     def from_weight(cls, W, bias=None, eff_bit=None, residual=False, ratio=1.0, default_split=1024,
-                    min_split=8, use_itq=False, itq_n_iter=50, quant_func="SmoothSign", key=None):
+                    min_split=8, use_itq=False, itq_n_iter=50, quant_func="SmoothSign", key=None, svd="full"):
         out_f, in_f = W.shape
         s = split_dim(in_f, out_f, eff_bit, residual, default_split, ratio, min_split)
         layer = cls(in_f, out_f, s, residual, bias is not None, quant_func, eff_bit)
         W = W.astype(mx.float32)
         k1, k2 = mx.random.split(key) if key is not None else (None, None)
-        main = decompose(W, s, use_itq, itq_n_iter, k1)
+        main = decompose(W, s, use_itq, itq_n_iter, k1, svd)
         layer.update(dict(zip(_NAMES, main)))
         if residual:
-            res = decompose(W - approximation(*main), s, use_itq, itq_n_iter, k2)
+            res = decompose(W - approximation(*main), s, use_itq, itq_n_iter, k2, svd)
             layer.update({n + "_R": t for n, t in zip(_NAMES, res)})
         if bias is not None:
             layer.bias = bias.astype(mx.float32)
@@ -251,7 +337,7 @@ def convert_to_trainable(model, config, args, verbose=True):
     common = dict(
         eff_bit=args.eff_bit, residual=args.residual, default_split=args.split_dim,
         min_split=args.min_split_dim, use_itq=args.use_itq, itq_n_iter=args.itq_n_iter,
-        quant_func=args.quant_func,
+        quant_func=args.quant_func, svd=getattr(args, "svd", "full"),
     )
     for i, (path, lin) in enumerate(linears):
         key, sub = mx.random.split(key)
@@ -454,7 +540,10 @@ def train(args):
         student.lm_head = teacher.lm_head
     from .api import prepare_qat
 
-    prepare_qat(student, only_littlebit=args.only_littlebit)
+    prepare_qat(
+        student, only_littlebit=args.only_littlebit, dtype=getattr(mx, getattr(args, "train_dtype", "float32")),
+        compute_dtype=getattr(mx, args.compute_dtype) if getattr(args, "compute_dtype", None) else None,
+    )
     params = quant_params(args)
 
     t_store = add_taps(teacher)
@@ -476,7 +565,13 @@ def train(args):
         kd, l2l = kd_losses(s_logits, s_reps, t_logits, t_reps, args.l2l_scale)
         return kd + l2l, (kd, l2l)
 
-    loss_and_grad = nn.value_and_grad(student, loss_fn)
+    value_and_grad = nn.value_and_grad(student, loss_fn)
+
+    def loss_and_grad(tokens, t_logits, t_reps):
+        return value_and_grad(student, tokens, t_logits, t_reps)
+
+    if getattr(args, "compile", True):
+        loss_and_grad = mx.compile(loss_and_grad, inputs=student.state, outputs=student.state)
     order = np.concatenate([np.random.permutation(len(data)) for _ in range(math.ceil(args.epochs) + 1)])
     cursor = 0
     tic = time.perf_counter()
@@ -487,11 +582,13 @@ def train(args):
             cursor += args.batch_size
             t_logits, t_reps = forward_with_hidden(teacher, t_store, tokens)
             mx.eval(t_logits, t_reps)
-            (loss, (kd, l2l)), g = loss_and_grad(student, tokens, t_logits, t_reps)
+            (loss, (kd, l2l)), g = loss_and_grad(tokens, t_logits, t_reps)
             g = tree_map(lambda a: a / args.grad_accum, g)
             grads = g if grads is None else tree_map(mx.add, grads, g)
             mx.eval(loss, grads)
             logs += np.array([loss.item(), kd.item(), l2l.item()]) / args.grad_accum
+        if getattr(args, "grad_clip", 0) > 0:
+            grads, _ = optim.clip_grad_norm(grads, args.grad_clip)
         opt.update(student, grads)
         mx.eval(student.parameters(), opt.state)
         if step % args.steps_per_report == 0 or step in (1, steps):
@@ -530,10 +627,20 @@ def main():
     parser.add_argument("--min-split-dim", type=int, default=8)
     parser.add_argument("--use-itq", action="store_true", help="LittleBit-2 joint ITQ initialization.")
     parser.add_argument("--itq-n-iter", type=int, default=50)
+    parser.add_argument("--svd", default="full", choices=["full", "randomized"],
+                        help="randomized: top-k SVD of each weight, a faster initialization.")
     parser.add_argument("--init-only", action="store_true",
                         help="Only initialize the LittleBit layers (SVD, ITQ) and save, without training.")
     parser.add_argument("--only-littlebit", action="store_true",
                         help="Train only the LittleBit layers; keep the norms frozen too.")
+    parser.add_argument("--train-dtype", default="float32", choices=["float32", "bfloat16"],
+                        help="dtype of the trained parameters; bfloat16 saves memory.")
+    parser.add_argument("--compute-dtype", default=None, choices=["bfloat16", "float16", "float32"],
+                        help="dtype of the LittleBit products (default: that of the model, bfloat16).")
+    parser.add_argument("--grad-clip", type=float, default=1.0,
+                        help="Clip the global gradient norm (max_grad_norm of the PyTorch code); 0: off.")
+    parser.add_argument("--no-compile", dest="compile", action="store_false",
+                        help="Run the training step without mx.compile.")
     parser.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
     parser.add_argument("--steps-per-report", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)

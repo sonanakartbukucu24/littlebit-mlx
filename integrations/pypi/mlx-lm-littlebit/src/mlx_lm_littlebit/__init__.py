@@ -14,7 +14,7 @@ from .layers import LittleBitLinear, littlebit_quantize, pack_signs, unpack_sign
 from .loader import install, is_littlebit_checkpoint, load_littlebit_model, uninstall
 from .lora import LoRALittleBitLinear
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "LittleBitLinear",

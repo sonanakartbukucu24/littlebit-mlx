@@ -62,6 +62,7 @@ def quantize_model(
     split_dim: int = 1024,
     min_split_dim: int = 8,
     seed: int = 42,
+    svd: str = "full",
     config: dict = None,
     verbose: bool = False,
 ) -> dict:
@@ -69,25 +70,46 @@ def quantize_model(
 
     The initialization is that of the PyTorch code: SVD, optional joint ITQ
     (LittleBit-2), and rank-one scales. ``split_dim`` follows from ``eff_bit``,
-    counting the residual pair and the scales. Returns the quantization
+    counting the residual pair and the scales. ``svd="randomized"`` computes
+    only the top singular vectors of each weight: a faster initialization,
+    slightly less exact than the full SVD. Returns the quantization
     parameters that ``config.json`` of a LittleBit checkpoint carries.
     """
     args = argparse.Namespace(
         eff_bit=eff_bit, residual=residual, use_itq=use_itq, itq_n_iter=itq_n_iter,
         quant_func=quant_func, kv_factor=kv_factor, split_dim=split_dim,
-        min_split_dim=min_split_dim, seed=seed,
+        min_split_dim=min_split_dim, seed=seed, svd=svd,
     )
     qat.convert_to_trainable(model, _model_config(model, config), args, verbose=verbose)
     return qat.quant_params(args)
 
 
-def prepare_qat(model: nn.Module, only_littlebit: bool = False) -> nn.Module:
-    """Set which parameters train, in float32, and put the model in training mode.
+def prepare_qat(
+    model: nn.Module, only_littlebit: bool = False, dtype=mx.float32, compute_dtype=None
+) -> nn.Module:
+    """Set which parameters train, cast them to ``dtype``, and put the model in training mode.
 
     By default everything trains except the embeddings and ``lm_head``, as in
     the PyTorch code. ``only_littlebit=True`` trains only the LittleBit
-    factors, scales and biases.
+    factors, scales and biases. ``dtype=mx.bfloat16`` halves the memory of the
+    trained parameters and their optimizer state, at some cost in precision.
+    The LittleBit products run in ``compute_dtype``, by default the most common
+    float dtype of the other layers (bfloat16 for mlx-lm models).
     """
+    if compute_dtype is None:
+        sizes = {}  # elements per float dtype, outside the LittleBit layers
+        for _, m in model.named_modules():
+            if isinstance(m, qat.TrainableLittleBitLinear) or m.children():
+                continue
+            for _, v in tree_flatten(m.parameters()):
+                if mx.issubdtype(v.dtype, mx.floating):
+                    sizes[v.dtype] = sizes.get(v.dtype, 0) + v.size
+        compute_dtype = max(sizes, key=sizes.get) if sizes else mx.float32
+    # The LittleBit products run in the model's dtype (bfloat16) even when a
+    # float32 norm weight has promoted the activations: mixed precision.
+    model.apply_to_modules(
+        lambda _, m: setattr(m, "compute_dtype", compute_dtype) if isinstance(m, qat.TrainableLittleBitLinear) else None
+    )
     if only_littlebit:
         model.freeze()
         model.apply_to_modules(
@@ -98,7 +120,7 @@ def prepare_qat(model: nn.Module, only_littlebit: bool = False) -> nn.Module:
         model.apply_to_modules(lambda k, m: m.freeze() if k.endswith(_FROZEN) else None)
     model.update(
         tree_map(
-            lambda p: p.astype(mx.float32) if mx.issubdtype(p.dtype, mx.floating) else p,
+            lambda p: p.astype(dtype) if mx.issubdtype(p.dtype, mx.floating) else p,
             model.trainable_parameters(),
         )
     )

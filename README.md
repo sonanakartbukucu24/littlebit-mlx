@@ -83,7 +83,7 @@ mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
 
-mlx-lm has no plugin interface for quantization methods. The wheel installs `mlx_lm_littlebit.pth`: at Python start it adds an import hook that imports nothing heavy, and when `mlx_lm.utils` is imported, the hook wraps `load_model` and `save_model`. LittleBit checkpoints load with LittleBit layers and LittleBit models save in the PyTorch checkpoint layout; everything else goes to mlx-lm unchanged. `MLX_LM_LITTLEBIT_DISABLE=1` turns the hook off. The package has its own README (shown on PyPI), license files and 19 tests.
+mlx-lm has no plugin interface for quantization methods. The wheel installs `mlx_lm_littlebit.pth`: at Python start it adds an import hook that imports nothing heavy, and when `mlx_lm.utils` is imported, the hook wraps `load_model` and `save_model`. LittleBit checkpoints load with LittleBit layers and LittleBit models save in the PyTorch checkpoint layout; everything else goes to mlx-lm unchanged. `MLX_LM_LITTLEBIT_DISABLE=1` turns the hook off. The package has its own README (shown on PyPI), license files and 23 tests.
 
 Version 0.2.0 adds the good ideas of Om1f's `mlx-littlebit` branch on top of the faithful port (only in this package for now; the patch for an mlx-lm clone does not have them yet):
 
@@ -91,13 +91,21 @@ Version 0.2.0 adds the good ideas of Om1f's `mlx-littlebit` branch on top of the
 - Building blocks for your own training loop: `quantize_model` (SVD, ITQ and rank-one scales, as in the PyTorch code), `prepare_qat`, `unpack_model` (continue training a saved LittleBit model) and `save_model` (also behind `mlx_lm.utils.save_model`).
 - `mlx_lm.littlebit --init-only` (initialize and save without training) and `--only-littlebit` (train only the LittleBit layers).
 
+Version 0.3.0 makes training faster and lighter, without a loss in the measured quality:
+
+- Mixed precision: the trained parameters stay in float32, the products run in bfloat16, and the scales are folded into the factors so that each layer is two matmuls (the main and residual pairs together). The step is compiled with `mx.compile`.
+- Faster initialization: a thin SVD (the same singular vectors without the full square factors), ITQ on the GPU with Newton–Schulz iterations instead of a CPU SVD per step, and `--svd randomized` as an option.
+- `--grad-clip 1.0` by default, the `max_grad_norm` of the Hugging Face Trainer that the PyTorch code uses.
+
+On Qwen3-0.6B (0.55 bits per weight, residual, ITQ, M4 16 GB) a training step went from 5.5 s and 15.0 GB to 1.5 s and 7.9 GB, and the initialization from 183 s to 70 s (32 s with `--svd randomized`). The package README has the measurements. In a three-seed comparison with the same plain training loop, warmup and cosine decay, 200 steps, the 0.3.0 defaults reached WikiText-2 perplexity 1035 / 1380 / 1148 at 0.544 bits per weight; Om1f's `mlx-littlebit` branch reached 1613 / 2051 / 1781 at 0.618 bits per weight, with 2.0 s steps and 9.6 GB. The thin SVD is also in the `littlebit_mlx` package and in the mlx-lm patch; the other 0.3.0 changes are only in this package.
+
 Unlike that branch, the bit budget counts the residual pair and the scales, as the PyTorch code does: `--eff-bit 0.55 --residual` gives `split_dim` 544 for a 4096×4096 layer, not 1120.
 
 | check | result |
 |---|---|
-| `python -m build` | `mlx_lm_littlebit-0.2.0.tar.gz` and `mlx_lm_littlebit-0.2.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` and `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | passes for both files |
-| wheel in a clean virtual environment | the 19 tests pass; Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
+| wheel in a clean virtual environment | the 23 tests pass; Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
 | PyTorch checkpoints (Llama, Phi-3 fixtures) loaded and saved again | same tensor names, shapes, packed signs and scales |
 | stock `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 steps, 4 layers | validation loss 17.2 → 4.7 |
 | stock `mlx_lm.fuse` on that adapter | 1-bit model with 28 adapters, loads and generates; `--dequantize` gives dense layers |
@@ -194,7 +202,7 @@ mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merha
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
 
-mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_lm_littlebit.pth` dosyasını kurar: Python açılırken ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler; `mlx_lm.utils` içe aktarıldığında kanca `load_model` ve `save_model`'ı sarmalar. LittleBit checkpoint'leri LittleBit katmanlarıyla yüklenir, LittleBit modelleri PyTorch checkpoint düzeninde kaydedilir; geri kalan her şey hiç değişmeden mlx-lm'e gider. `MLX_LM_LITTLEBIT_DISABLE=1` kancayı kapatır. Paketin kendi README'si (PyPI'da görünen), lisans dosyaları ve 19 testi var.
+mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_lm_littlebit.pth` dosyasını kurar: Python açılırken ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler; `mlx_lm.utils` içe aktarıldığında kanca `load_model` ve `save_model`'ı sarmalar. LittleBit checkpoint'leri LittleBit katmanlarıyla yüklenir, LittleBit modelleri PyTorch checkpoint düzeninde kaydedilir; geri kalan her şey hiç değişmeden mlx-lm'e gider. `MLX_LM_LITTLEBIT_DISABLE=1` kancayı kapatır. Paketin kendi README'si (PyPI'da görünen), lisans dosyaları ve 23 testi var.
 
 0.2.0 sürümü, orijinale sadık portun üzerine Om1f'in `mlx-littlebit` dalındaki iyi fikirleri ekler (şimdilik yalnızca bu pakette; mlx-lm klonu için olan patch'te henüz yok):
 
@@ -202,13 +210,21 @@ mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_
 - Kendi eğitim döngünüz için yapı taşları: `quantize_model` (PyTorch kodundaki gibi SVD, ITQ ve rank-one ölçekler), `prepare_qat`, `unpack_model` (kaydedilmiş bir LittleBit modelinin eğitimine devam) ve `save_model` (`mlx_lm.utils.save_model`'ın arkasında da çalışır).
 - `mlx_lm.littlebit --init-only` (eğitmeden başlatıp kaydeder) ve `--only-littlebit` (yalnızca LittleBit katmanlarını eğitir).
 
+0.3.0 sürümü eğitimi, ölçülen kaliteden kayıp olmadan daha hızlı ve hafif yapar:
+
+- Karma hassasiyet: eğitilen parametreler float32'de kalır, çarpımlar bfloat16'da yapılır, ölçekler çarpanlara gömülür; böylece her katman iki matmul olur (ana ve residual çift birlikte). Eğitim adımı `mx.compile` ile derlenir.
+- Daha hızlı başlatma: thin SVD (tam kare çarpanlar olmadan aynı tekil vektörler), her adımda CPU'da SVD yerine GPU'da Newton–Schulz iterasyonlarıyla ITQ, ve seçenek olarak `--svd randomized`.
+- Varsayılan `--grad-clip 1.0`: PyTorch kodunun kullandığı Hugging Face Trainer'ın `max_grad_norm` değeri.
+
+Qwen3-0.6B'de (0.55 bit/ağırlık, residual, ITQ, M4 16 GB) bir eğitim adımı 5,5 s ve 15,0 GB'tan 1,5 s ve 7,9 GB'a, başlatma 183 s'den 70 s'ye indi (`--svd randomized` ile 32 s). Ölçümler paketin README'sinde. Aynı sade eğitim döngüsüyle (warmup ve cosine düşüş, 200 adım) yapılan üç tohumluk karşılaştırmada 0.3.0 varsayılanları 0,544 bit/ağırlıkta WikiText-2 perplexity 1035 / 1380 / 1148'e ulaştı; Om1f'in `mlx-littlebit` dalı 0,618 bit/ağırlıkta 1613 / 2051 / 1781'e, 2,0 s'lik adımlar ve 9,6 GB ile. Thin SVD `littlebit_mlx` paketinde ve mlx-lm patch'inde de var; 0.3.0'ın diğer değişiklikleri yalnızca bu pakette.
+
 O daldan farklı olarak bit bütçesi, PyTorch kodundaki gibi residual çifti ve ölçekleri de sayar: 4096×4096 bir katmanda `--eff-bit 0.55 --residual` ile `split_dim` 1120 değil 544 olur.
 
 | kontrol | sonuç |
 |---|---|
-| `python -m build` | `mlx_lm_littlebit-0.2.0.tar.gz` ve `mlx_lm_littlebit-0.2.0-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` ve `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | iki dosya için de geçiyor |
-| wheel, temiz bir sanal ortamda | 19 test geçiyor; Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
+| wheel, temiz bir sanal ortamda | 23 test geçiyor; Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
 | PyTorch checkpoint'leri (Llama, Phi-3 fixture'ları) yüklenip yeniden kaydedildiğinde | aynı tensör adları, şekiller, paketli işaretler ve ölçekler |
 | standart `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 adım, 4 katman | doğrulama kaybı 17,2 → 4,7 |
 | o adaptörle standart `mlx_lm.fuse` | 28 adaptörlü 1-bit model; yükleniyor ve metin üretiyor; `--dequantize` yoğun katmanlar veriyor |

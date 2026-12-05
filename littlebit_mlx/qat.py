@@ -127,6 +127,19 @@ _CPU = mx.cpu  # mx.linalg.svd / qr run on the CPU
 
 
 def _svd(X):
+    """Thin SVD: U (m, k), S (k,), Vt (k, n) with k = min(m, n).
+
+    The SVD of the small QR factor gives the same singular triplets as the
+    full SVD, without the (m, m) or (n, n) factor that mx.linalg.svd returns.
+    """
+    m, n = X.shape
+    if m > n:
+        Q, R = mx.linalg.qr(X, stream=_CPU)
+        Ur, S, Vt = mx.linalg.svd(R, stream=_CPU)
+        return Q @ Ur, S, Vt
+    if m < n:
+        U, S, Vt = _svd(X.T)
+        return Vt.T, S, U.T
     return mx.linalg.svd(X, stream=_CPU)
 
 

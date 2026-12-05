@@ -106,6 +106,74 @@ class TestQuantizeAPI(unittest.TestCase):
         self.assertEqual(s, 544)
         self.assertLessEqual(qat.eff_bits(4096, 4096, s, True), 0.55)
 
+    def test_thin_and_randomized_svd(self):
+        mx.random.seed(4)
+        for shape in ((300, 80), (80, 300), (90, 90)):
+            X = mx.random.normal(shape)
+            U, S, Vt = qat._svd(X)
+            k = min(shape)
+            self.assertEqual((U.shape, S.shape, Vt.shape), ((shape[0], k), (k,), (k, shape[1])))
+            self.assertLess(rel_err(S, mx.linalg.svd(X, stream=mx.cpu)[1][:k]), 1e-4)
+            self.assertLess(rel_err((U * S) @ Vt, X), 1e-4)
+        # A decaying spectrum, as in trained weights: the top singular values are recovered.
+        A, _ = mx.linalg.qr(mx.random.normal((400, 120)), stream=mx.cpu)
+        B, _ = mx.linalg.qr(mx.random.normal((200, 120)), stream=mx.cpu)
+        W = (A * (1.0 / mx.arange(1, 121))) @ B.T
+        U, S, Vt = qat.randomized_svd(W, 16, key=mx.random.key(0))
+        self.assertEqual((U.shape, S.shape, Vt.shape), ((400, 16), (16,), (16, 200)))
+        self.assertLess(rel_err(S, 1.0 / mx.arange(1, 17)), 1e-3)
+
+    def test_randomized_init_and_bf16_training(self):
+        config = llama_config()
+        mx.random.seed(5)
+        a = llama.Model(llama.ModelArgs.from_dict(config))
+        b = llama.Model(llama.ModelArgs.from_dict(config))
+        b.update(a.parameters())
+        W = a.model.layers[0].mlp.gate_proj.weight.astype(mx.float32)
+        mlx_lm_littlebit.quantize_model(a, eff_bit=1.0, residual=True, use_itq=True, itq_n_iter=5)
+        mlx_lm_littlebit.quantize_model(b, eff_bit=1.0, residual=True, use_itq=True, itq_n_iter=5, svd="randomized")
+        err = lambda m: rel_err(m.model.layers[0].mlp.gate_proj.dense_weight(), W)
+        self.assertLess(err(b), 1.1 * err(a))  # about as close to W as the full SVD
+        mlx_lm_littlebit.prepare_qat(b, only_littlebit=True, dtype=mx.bfloat16)
+        params = tree_flatten(b.trainable_parameters())
+        self.assertTrue(params and all(v.dtype == mx.bfloat16 for _, v in params))
+        tokens = mx.random.randint(0, 96, (2, 12))
+        loss, grads = nn.value_and_grad(b, ce_loss)(b, tokens)
+        self.assertTrue(all(mx.isfinite(g).all().item() for _, g in tree_flatten(grads)))
+
+    def test_folded_training_forward(self):
+        """The two-matmul forward equals the per-branch reference, values and gradients."""
+        mx.random.seed(6)
+        for residual in (False, True):
+            W = mx.random.normal((96, 200)) * 0.05
+            layer = qat.TrainableLittleBitLinear.from_weight(
+                W, mx.random.normal((96,)), eff_bit=1.0, residual=residual, use_itq=True, itq_n_iter=5
+            )
+            x, g = mx.random.normal((7, 200)), mx.random.normal((7, 96))
+
+            def ref(m, x):
+                y = m._branch(x, "") + m.bias
+                return y + m._branch(x, "_R") if m.residual else y
+
+            self.assertLess(rel_err(layer(x), ref(layer, x)), 1e-5)
+            self.assertLess(rel_err(layer(x), x @ layer.dense_weight().T + layer.bias), 1e-5)
+            ga = tree_flatten(nn.value_and_grad(layer, lambda m, x: (m(x) * g).sum())(layer, x)[1])
+            gb = tree_flatten(nn.value_and_grad(layer, lambda m, x: (ref(m, x) * g).sum())(layer, x)[1])
+            for (k, a), (_, b) in zip(ga, gb):
+                self.assertLess(rel_err(a, b), 1e-5, k)
+
+    def test_mixed_precision_compute_dtype(self):
+        config = llama_config()
+        model = llama.Model(llama.ModelArgs.from_dict(config))
+        model.set_dtype(mx.bfloat16)
+        mlx_lm_littlebit.quantize_model(model, eff_bit=1.0, residual=True, itq_n_iter=5)
+        mlx_lm_littlebit.prepare_qat(model)  # float32 parameters, norms included
+        layers = [m for _, m in model.named_modules() if isinstance(m, qat.TrainableLittleBitLinear)]
+        self.assertTrue(all(m.compute_dtype == mx.bfloat16 for m in layers))
+        self.assertEqual(model.model.norm.weight.dtype, mx.float32)
+        q = model.model.layers[0].self_attn.q_proj
+        self.assertEqual(q(mx.ones((1, 64), mx.float32)).dtype, mx.bfloat16)
+
     def test_prepare_qat(self):
         model = llama.Model(llama.ModelArgs.from_dict(llama_config()))
         mlx_lm_littlebit.quantize_model(model, eff_bit=1.0, residual=True, itq_n_iter=5)

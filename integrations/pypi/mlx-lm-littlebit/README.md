@@ -67,7 +67,9 @@ mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path qwen3-0.6b-littlebit \
 
 The command initializes the factors from an SVD of each weight (`--use-itq`: joint ITQ initialization of LittleBit-2), then trains them by distillation from the original model: KL divergence of the logits plus `--l2l-scale` times the mean squared error of the hidden states, as in the PyTorch code. The output has the format of the PyTorch code, so this package and the original LittleBit evaluation both load it.
 
-Main options: `--eff-bit` (target bits per weight; with `--residual` the budget covers both pairs and the scales, as in the PyTorch code), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` or `--data-path <text file>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (train only the LittleBit layers, not the norms), `--init-only` (initialize and save, no training). Run `mlx_lm.littlebit --help` for all of them.
+Main options: `--eff-bit` (target bits per weight; with `--residual` the budget covers both pairs and the scales, as in the PyTorch code), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` or `--data-path <text file>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (train only the LittleBit layers, not the norms), `--init-only` (initialize and save, no training), `--svd full|randomized` (randomized: top singular vectors only, a faster initialization), `--grad-clip` (global gradient norm, 1.0 as in the PyTorch code; 0 turns it off), `--compute-dtype`, `--train-dtype`, `--no-compile`. Run `mlx_lm.littlebit --help` for all of them.
+
+Training is mixed precision: the trained parameters and the optimizer state are float32, the products run in the model's dtype (bfloat16), with the scales folded into the factors so that each layer is two matmuls. The step is compiled with `mx.compile`.
 
 On a 16 GB Mac, Qwen3-0.6B trains at a sequence length of 1024 with a peak of about 10 GB. Training to good quality needs hundreds of millions of tokens; for large models, the PyTorch code on GPUs is faster.
 
@@ -83,11 +85,13 @@ from mlx_lm_littlebit import prepare_qat, quantize_model, save_model
 model, tokenizer = load("Qwen/Qwen3-0.6B")
 params = quantize_model(model, eff_bit=0.55, residual=True, use_itq=True)  # SVD + ITQ init
 prepare_qat(model)  # only_littlebit=True: train the LittleBit layers only
-loss_and_grad = nn.value_and_grad(model, my_loss)
+loss_and_grad = nn.value_and_grad(model, my_loss)  # wrap your step in mx.compile for speed
 opt = optim.AdamW(learning_rate=4e-5)
 ...
 save_model("out", model)  # PyTorch checkpoint layout; add config.json with `params`
 ```
+
+`quantize_model(..., svd="randomized")` gives the faster initialization. `prepare_qat` keeps the trained parameters in float32 (`dtype=`) and runs the LittleBit products in the model's dtype (`compute_dtype=`).
 
 To continue training a saved LittleBit model, load it and call `unpack_model(model)`: the packed layers become trainable again (the signs are kept; the latent values start small, so that they can still flip).
 
@@ -105,6 +109,17 @@ The adapters train on top of the frozen 1-bit layers (the Metal kernels get a ba
 ### Validation
 
 This code comes from the [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) port, where it is checked against the original PyTorch code: Qwen3-8B 0.55 bpw gives WikiText-2 perplexity 24.489 (original 24.475), C4 32.091 (32.098) and ARC-Easy 0.444024 (0.444024); training gives the same forward outputs and gradients (error ≤ 1e-6). The tests check that a PyTorch checkpoint loaded and saved again keeps the same tensor names, shapes, signs and scales.
+
+Training speed and stability, Qwen3-0.6B at 0.55 bits per weight with a residual pair and ITQ, on an M4 with 16 GB. The same plain loop for every row: next-token cross-entropy on WikiText-2, batches of 2 × 512 tokens, 200 steps, AdamW with warmup and cosine decay, only the LittleBit layers trained, 3 seeds; perplexity on 16k WikiText-2 test tokens (the base model gives 26.2; 200 steps is far from a trained model, this compares how fast each setup learns):
+
+| setup | step | peak memory | initialization | perplexity, 3 seeds |
+|---|---|---|---|---|
+| 0.2.0 | 5.5 s | 15.0 GB | 183 s | — |
+| 0.3.0, float32 products | 2.0 s | 11.1 GB | 70 s | 1380, 1398, 1215 |
+| 0.3.0 (default) | 1.5 s | 7.9 GB | 70 s | 1035, 1380, 1148 |
+| 0.3.0, `--svd randomized` | 1.5 s | 7.9 GB | 32 s | same as the full SVD on average (3 seeds, constant learning rate) |
+
+The changes that make it faster give the same values in float32: the folded forward and its gradients match the per-branch form within 1e-6, and the thin SVD and the GPU (Newton–Schulz) ITQ solve the same problems as before (the ITQ quantization error is the same). Only the bfloat16 products change numbers (about 0.5% in the gradients), and the table shows no loss from them.
 
 ### License
 
@@ -169,7 +184,9 @@ mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path qwen3-0.6b-littlebit \
 
 Komut, çarpanları her ağırlığın SVD'sinden başlatır (`--use-itq`: LittleBit-2'nin ortak ITQ başlatması), sonra orijinal modelden distillation ile eğitir. Kayıp, PyTorch kodundaki gibi logit'ler arasındaki KL ıraksaması + `--l2l-scale` × katman çıktılarının ortalama kare hatasıdır. Çıktı PyTorch kodunun formatındadır; hem bu paket hem orijinal LittleBit değerlendirmesi onu açabilir.
 
-Temel seçenekler: `--eff-bit` (hedef bit/ağırlık; `--residual` ile bütçe, PyTorch kodundaki gibi iki çifti ve ölçekleri birlikte kapsar), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` ya da `--data-path <metin dosyası>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (yalnızca LittleBit katmanlarını eğitir, norm katmanlarını değil), `--init-only` (yalnızca başlatır ve kaydeder, eğitmez). Hepsi için: `mlx_lm.littlebit --help`.
+Temel seçenekler: `--eff-bit` (hedef bit/ağırlık; `--residual` ile bütçe, PyTorch kodundaki gibi iki çifti ve ölçekleri birlikte kapsar), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` ya da `--data-path <metin dosyası>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (yalnızca LittleBit katmanlarını eğitir, norm katmanlarını değil), `--init-only` (yalnızca başlatır ve kaydeder, eğitmez), `--svd full|randomized` (randomized: yalnızca en büyük tekil vektörler, daha hızlı başlatma), `--grad-clip` (global gradyan normu; PyTorch kodundaki gibi 1.0, 0 kapatır), `--compute-dtype`, `--train-dtype`, `--no-compile`. Hepsi için: `mlx_lm.littlebit --help`.
+
+Eğitim karma hassasiyetlidir: eğitilen parametreler ve optimizer durumu float32'dir, çarpımlar modelin tipinde (bfloat16) yapılır. Ölçekler çarpanlara gömülür, böylece her katman iki matmul olur. Eğitim adımı `mx.compile` ile derlenir.
 
 16 GB'lık bir Mac'te Qwen3-0.6B, dizi uzunluğu 1024'te ~10 GB tepe bellekle eğitilir. İyi kaliteye ulaşmak yüz milyonlarca token gerektirir; büyük modeller için GPU'larda orijinal PyTorch kodu daha hızlıdır.
 
@@ -185,11 +202,13 @@ from mlx_lm_littlebit import prepare_qat, quantize_model, save_model
 model, tokenizer = load("Qwen/Qwen3-0.6B")
 params = quantize_model(model, eff_bit=0.55, residual=True, use_itq=True)  # SVD + ITQ başlatma
 prepare_qat(model)  # only_littlebit=True: yalnızca LittleBit katmanları eğitilir
-loss_and_grad = nn.value_and_grad(model, my_loss)
+loss_and_grad = nn.value_and_grad(model, my_loss)  # hız için adımı mx.compile ile sarın
 opt = optim.AdamW(learning_rate=4e-5)
 ...
 save_model("out", model)  # PyTorch checkpoint düzeni; `params` ile bir config.json ekleyin
 ```
+
+`quantize_model(..., svd="randomized")` daha hızlı başlatır. `prepare_qat` eğitilen parametreleri float32'de tutar (`dtype=`) ve LittleBit çarpımlarını modelin tipinde yapar (`compute_dtype=`).
 
 Kaydedilmiş bir LittleBit modelinin eğitimine devam etmek için modeli yükleyip `unpack_model(model)` çağırın: paketli katmanlar yeniden eğitilebilir hale gelir (işaretler korunur; gizli değerler küçük başlar ki işaretler hâlâ değişebilsin).
 
@@ -207,6 +226,17 @@ Adaptörler donmuş 1-bit katmanların üzerinde eğitilir (eğitim modunda Meta
 ### Doğrulama
 
 Bu kod [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) portundan geliyor ve orada orijinal PyTorch koduna karşı kontrol edildi: 0.55 bitlik Qwen3-8B'de WikiText-2 perplexity 24.489 (orijinal 24.475), C4 32.091 (32.098), ARC-Easy 0.444024 (0.444024). Eğitimde ileri geçiş çıktıları ve gradyanlar aynı (hata ≤ 1e-6). Testler, yüklenip yeniden kaydedilen bir PyTorch checkpoint'inin tensör adlarını, şekillerini, işaretlerini ve ölçeklerini koruduğunu da kontrol ediyor.
+
+Eğitim hızı ve kararlılığı; Qwen3-0.6B, 0.55 bit/ağırlık, residual çift ve ITQ, M4 16 GB. Her satırda aynı sade döngü: WikiText-2 üzerinde bir sonraki token cross-entropy'si, 2 × 512 token'lık batch'ler, 200 adım, warmup ve cosine düşüşlü AdamW, yalnızca LittleBit katmanları eğitiliyor, 3 tohum. Perplexity 16 bin WikiText-2 test token'ında ölçüldü (temel model 26.2 verir; 200 adım eğitilmiş bir modelden çok uzaktır, burada her ayarın ne kadar hızlı öğrendiği karşılaştırılıyor):
+
+| ayar | adım | tepe bellek | başlatma | perplexity, 3 tohum |
+|---|---|---|---|---|
+| 0.2.0 | 5.5 s | 15.0 GB | 183 s | — |
+| 0.3.0, float32 çarpımlar | 2.0 s | 11.1 GB | 70 s | 1380, 1398, 1215 |
+| 0.3.0 (varsayılan) | 1.5 s | 7.9 GB | 70 s | 1035, 1380, 1148 |
+| 0.3.0, `--svd randomized` | 1.5 s | 7.9 GB | 32 s | ortalamada tam SVD ile aynı (3 tohum, sabit öğrenme oranı) |
+
+Hızlandıran değişiklikler float32'de aynı değerleri verir: birleştirilmiş ileri geçiş ve gradyanları, kol kol hesaplanan biçimle 1e-6 içinde aynıdır; thin SVD ve GPU'daki (Newton–Schulz) ITQ öncekiyle aynı problemleri çözer (ITQ kuantizasyon hatası aynıdır). Yalnızca bfloat16 çarpımlar sayıları değiştirir (gradyanlarda yaklaşık %0.5), ve tablo bundan bir kayıp göstermiyor.
 
 ### Lisans
 
