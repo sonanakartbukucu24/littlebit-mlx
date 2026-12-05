@@ -2592,10 +2592,10 @@ index 0000000..d092003
 +]
 diff --git a/mlx_lm/littlebit/training.py b/mlx_lm/littlebit/training.py
 new file mode 100644
-index 0000000..ac67d86
+index 0000000..bf56f67
 --- /dev/null
 +++ b/mlx_lm/littlebit/training.py
-@@ -0,0 +1,1233 @@
+@@ -0,0 +1,1237 @@
 +"""Quantization, QAT and LoRA building blocks for LittleBit.
 +
 +The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
@@ -3164,9 +3164,13 @@ index 0000000..ac67d86
 +    """
 +    if num_layers is None:
 +        return None
++    if num_layers <= 0:
++        # Python's ``blocks[-0:]`` is the whole list; an explicit 0 means
++        # "no blocks", not "all blocks".
++        return []
 +    blocks = getattr(model, "layers", None)
 +    if blocks is not None:
-+        selected = list(blocks[-max(num_layers, 0):])
++        selected = list(blocks[-num_layers:])
 +        return [
 +            path
 +            for path, module in model.named_modules()
@@ -3183,7 +3187,7 @@ index 0000000..ac67d86
 +        return None
 +    parent = max(groups, key=lambda p: len(groups[p]))
 +    ordered = [path for _, path in sorted(groups[parent])]
-+    return ordered[-max(num_layers, 0):]
++    return ordered[-num_layers:]
 +
 +
 +def apply_lora(
@@ -4264,10 +4268,10 @@ index 0000000..a95333a
 +    assert config["littlebit"]["converted_layers"] > 0
 diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
 new file mode 100644
-index 0000000..e198b9a
+index 0000000..077b6e7
 --- /dev/null
 +++ b/tests/test_littlebit_training.py
-@@ -0,0 +1,475 @@
+@@ -0,0 +1,485 @@
 +"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 +
 +import math
@@ -4627,6 +4631,16 @@ index 0000000..e198b9a
 +    assert keys
 +    assert all(k.startswith("model.layers.1.") for k in keys)
 +    assert not any(k.startswith("model.layers.0.") for k in keys)
++
++
++def test_apply_lora_zero_layers_adapts_nothing():
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    # blocks[-0:] would be every block; an explicit 0 must mean none.
++    assert lb.apply_lora(model, r=4, num_layers=0) == []
++    assert not any(
++        isinstance(m, lb.LoRALittleBitLinear) for _, m in model.named_modules()
++    )
 +
 +
 +def test_apply_lora_finds_nested_layers():

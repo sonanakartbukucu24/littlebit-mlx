@@ -359,6 +359,16 @@ def test_apply_lora_num_layers_uses_absolute_paths():
     assert not any(k.startswith("model.layers.0.") for k in keys)
 
 
+def test_apply_lora_zero_layers_adapts_nothing():
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    # blocks[-0:] would be every block; an explicit 0 must mean none.
+    assert lb.apply_lora(model, r=4, num_layers=0) == []
+    assert not any(
+        isinstance(m, lb.LoRALittleBitLinear) for _, m in model.named_modules()
+    )
+
+
 def test_apply_lora_finds_nested_layers():
     class Wrapper(nn.Module):
         def __init__(self, inner):

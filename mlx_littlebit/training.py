@@ -566,9 +566,13 @@ def _block_paths(model: nn.Module, num_layers: Optional[int]) -> Optional[List[s
     """
     if num_layers is None:
         return None
+    if num_layers <= 0:
+        # Python's ``blocks[-0:]`` is the whole list; an explicit 0 means
+        # "no blocks", not "all blocks".
+        return []
     blocks = getattr(model, "layers", None)
     if blocks is not None:
-        selected = list(blocks[-max(num_layers, 0):])
+        selected = list(blocks[-num_layers:])
         return [
             path
             for path, module in model.named_modules()
@@ -585,7 +589,7 @@ def _block_paths(model: nn.Module, num_layers: Optional[int]) -> Optional[List[s
         return None
     parent = max(groups, key=lambda p: len(groups[p]))
     ordered = [path for _, path in sorted(groups[parent])]
-    return ordered[-max(num_layers, 0):]
+    return ordered[-num_layers:]
 
 
 def apply_lora(
