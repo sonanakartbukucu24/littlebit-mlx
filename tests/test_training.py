@@ -359,6 +359,25 @@ def test_apply_lora_num_layers_uses_absolute_paths():
     assert not any(k.startswith("model.layers.0.") for k in keys)
 
 
+def test_apply_lora_finds_nested_layers():
+    class Wrapper(nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.model = inner
+
+        def __call__(self, x):
+            return self.model(x)
+
+    inner = _tiny_llama()
+    lb.quantize_model(inner, split_dim=16, dtype=mx.float32)
+    wrapper = Wrapper(inner)
+    assert not hasattr(wrapper, "layers")
+    keys = lb.apply_lora(wrapper, r=4, num_layers=1)
+    assert keys
+    assert all(k.startswith("model.model.layers.1.") for k in keys)
+    assert not any(k.startswith("model.model.layers.0.") for k in keys)
+
+
 def test_fused_layers_export_split_checkpoint_names():
     from mlx_littlebit.layer import FusedLittleBitPackedLinear
 

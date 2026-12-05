@@ -67,6 +67,10 @@ def load_wikitext_tokens(tokenizer, dataset, config, split, max_tokens=None):
 def batch_from_tokens(tokens, batch_size, seq_len, rng=None):
     """Return ``(batch_size, seq_len + 1)`` windows of token ids."""
     limit = len(tokens) - seq_len - 1
+    if limit <= 0:
+        raise ValueError(
+            f"need more than seq_len+1={seq_len + 1} tokens, got {len(tokens)}"
+        )
     rows = []
     for _ in range(batch_size):
         start = int(rng.integers(0, limit)) if rng is not None else 0
@@ -184,6 +188,17 @@ def main(argv=None):
         eval_tokens, args.batch_size, args.seq_len, args.eval_batches
     )
     print(f"  train tokens: {len(train_tokens):,}  eval windows: {len(evals)}")
+    needed = args.seq_len + 2
+    if len(train_tokens) < needed or len(eval_tokens) < needed:
+        parser.error(
+            f"--max-train-tokens must be at least seq_len+2={needed} "
+            f"(train={len(train_tokens)}, eval={len(eval_tokens)})"
+        )
+    if not evals:
+        parser.error(
+            f"no evaluation windows fit in {len(eval_tokens)} tokens; "
+            f"lower --seq-len or raise --max-train-tokens"
+        )
 
     if args.baseline:
         t0 = time.time()
@@ -246,7 +261,7 @@ def main(argv=None):
         return args.lr * (args.min_lr_ratio + (1 - args.min_lr_ratio) * cosine)
 
     model.train()
-    running = 0.0
+    running = None  # accumulate as an array; .item() would sync every micro-batch
     started = time.time()
     for step in range(args.steps):
         optimizer.learning_rate = lr_at(step)
@@ -257,7 +272,7 @@ def main(argv=None):
             )
             loss, g = value_and_grad(model, batch)
             grads = g if grads is None else tree_map(lambda a, b: a + b, grads, g)
-            running += loss.item()
+            running = loss if running is None else running + loss
         grads = tree_map(lambda g: g / max(1, args.grad_accum), grads)
         if args.clip_norm:
             grads, _ = optim.clip_grad_norm(grads, args.clip_norm)
@@ -265,13 +280,13 @@ def main(argv=None):
         mx.eval(model.parameters(), optimizer.state)
 
         if (step + 1) % args.log_every == 0:
-            avg = running / (args.log_every * max(1, args.grad_accum))
+            avg = float(running) / (args.log_every * max(1, args.grad_accum))
             per_step = (time.time() - started) / (step + 1)
             print(
                 f"  step {step + 1:5d}/{args.steps}  loss {avg:.4f}  "
                 f"lr {lr_at(step):.2e}  {per_step:.2f}s/step"
             )
-            running = 0.0
+            running = None
 
         if args.eval_every and (step + 1) % args.eval_every == 0:
             val = evaluate(model, evals)

@@ -557,6 +557,37 @@ class LoRALittleBitLinear(nn.Module):
         )
 
 
+def _block_paths(model: nn.Module, num_layers: Optional[int]) -> Optional[List[str]]:
+    """Absolute module paths of the last ``num_layers`` transformer blocks.
+
+    Prefers ``model.layers`` (the mlx-lm convention); falls back to discovering
+    ``...layers.<index>`` paths for wrappers that keep blocks at e.g.
+    ``model.model.layers`` without a ``layers`` property.
+    """
+    if num_layers is None:
+        return None
+    blocks = getattr(model, "layers", None)
+    if blocks is not None:
+        selected = list(blocks[-max(num_layers, 0):])
+        return [
+            path
+            for path, module in model.named_modules()
+            if any(module is block for block in selected)
+        ]
+
+    groups: Dict[str, List[Tuple[int, str]]] = {}
+    for path, _ in model.named_modules():
+        parts = path.split(".")
+        if len(parts) >= 2 and parts[-2] == "layers" and parts[-1].isdigit():
+            parent = ".".join(parts[:-2])
+            groups.setdefault(parent, []).append((int(parts[-1]), path))
+    if not groups:
+        return None
+    parent = max(groups, key=lambda p: len(groups[p]))
+    ordered = [path for _, path in sorted(groups[parent])]
+    return ordered[-max(num_layers, 0):]
+
+
 def apply_lora(
     model: nn.Module,
     r: int = 8,
@@ -579,16 +610,8 @@ def apply_lora(
     Returns:
         The adapted module paths.
     """
-    blocks = getattr(model, "layers", None)
     if keys is None:
-        block_paths = None
-        if num_layers is not None and blocks is not None:
-            selected = list(blocks[-max(num_layers, 0):])
-            block_paths = [
-                path
-                for path, module in model.named_modules()
-                if any(module is block for block in selected)
-            ]
+        block_paths = _block_paths(model, num_layers)
         keys = [
             path
             for path, module in model.named_modules()

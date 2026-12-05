@@ -2592,10 +2592,10 @@ index 0000000..d092003
 +]
 diff --git a/mlx_lm/littlebit/training.py b/mlx_lm/littlebit/training.py
 new file mode 100644
-index 0000000..c5ca3ee
+index 0000000..ac67d86
 --- /dev/null
 +++ b/mlx_lm/littlebit/training.py
-@@ -0,0 +1,1210 @@
+@@ -0,0 +1,1233 @@
 +"""Quantization, QAT and LoRA building blocks for LittleBit.
 +
 +The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
@@ -3155,6 +3155,37 @@ index 0000000..c5ca3ee
 +        )
 +
 +
++def _block_paths(model: nn.Module, num_layers: Optional[int]) -> Optional[List[str]]:
++    """Absolute module paths of the last ``num_layers`` transformer blocks.
++
++    Prefers ``model.layers`` (the mlx-lm convention); falls back to discovering
++    ``...layers.<index>`` paths for wrappers that keep blocks at e.g.
++    ``model.model.layers`` without a ``layers`` property.
++    """
++    if num_layers is None:
++        return None
++    blocks = getattr(model, "layers", None)
++    if blocks is not None:
++        selected = list(blocks[-max(num_layers, 0):])
++        return [
++            path
++            for path, module in model.named_modules()
++            if any(module is block for block in selected)
++        ]
++
++    groups: Dict[str, List[Tuple[int, str]]] = {}
++    for path, _ in model.named_modules():
++        parts = path.split(".")
++        if len(parts) >= 2 and parts[-2] == "layers" and parts[-1].isdigit():
++            parent = ".".join(parts[:-2])
++            groups.setdefault(parent, []).append((int(parts[-1]), path))
++    if not groups:
++        return None
++    parent = max(groups, key=lambda p: len(groups[p]))
++    ordered = [path for _, path in sorted(groups[parent])]
++    return ordered[-max(num_layers, 0):]
++
++
 +def apply_lora(
 +    model: nn.Module,
 +    r: int = 8,
@@ -3177,16 +3208,8 @@ index 0000000..c5ca3ee
 +    Returns:
 +        The adapted module paths.
 +    """
-+    blocks = getattr(model, "layers", None)
 +    if keys is None:
-+        block_paths = None
-+        if num_layers is not None and blocks is not None:
-+            selected = list(blocks[-max(num_layers, 0):])
-+            block_paths = [
-+                path
-+                for path, module in model.named_modules()
-+                if any(module is block for block in selected)
-+            ]
++        block_paths = _block_paths(model, num_layers)
 +        keys = [
 +            path
 +            for path, module in model.named_modules()
@@ -4241,10 +4264,10 @@ index 0000000..a95333a
 +    assert config["littlebit"]["converted_layers"] > 0
 diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
 new file mode 100644
-index 0000000..29bc745
+index 0000000..e198b9a
 --- /dev/null
 +++ b/tests/test_littlebit_training.py
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,475 @@
 +"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 +
 +import math
@@ -4604,6 +4627,25 @@ index 0000000..29bc745
 +    assert keys
 +    assert all(k.startswith("model.layers.1.") for k in keys)
 +    assert not any(k.startswith("model.layers.0.") for k in keys)
++
++
++def test_apply_lora_finds_nested_layers():
++    class Wrapper(nn.Module):
++        def __init__(self, inner):
++            super().__init__()
++            self.model = inner
++
++        def __call__(self, x):
++            return self.model(x)
++
++    inner = _tiny_llama()
++    lb.quantize_model(inner, split_dim=16, dtype=mx.float32)
++    wrapper = Wrapper(inner)
++    assert not hasattr(wrapper, "layers")
++    keys = lb.apply_lora(wrapper, r=4, num_layers=1)
++    assert keys
++    assert all(k.startswith("model.model.layers.1.") for k in keys)
++    assert not any(k.startswith("model.model.layers.0.") for k in keys)
 +
 +
 +def test_fused_layers_export_split_checkpoint_names():
