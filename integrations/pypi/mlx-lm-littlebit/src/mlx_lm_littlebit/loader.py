@@ -1,10 +1,10 @@
 # Derived from SamsungLabs/LittleBit (CC BY-NC 4.0) through the littlebit-mlx port.
 
-"""Teach ``mlx_lm.utils.load_model`` to load LittleBit checkpoints.
+"""Teach ``mlx_lm.utils.load_model`` and ``save_model`` about LittleBit.
 
 mlx-lm has no plugin interface for quantization methods, so this module
-wraps ``load_model``. Checkpoints without LittleBit weights go to the original
-function unchanged.
+wraps the two functions. Checkpoints and models without LittleBit layers go to
+the original functions unchanged.
 """
 
 import functools
@@ -96,27 +96,45 @@ def load_littlebit_model(
 
 
 def install(utils_module=None) -> None:
-    """Wrap ``mlx_lm.utils.load_model``. Calling it again does nothing."""
+    """Wrap ``mlx_lm.utils.load_model`` and ``save_model``. Calling it again does nothing.
+
+    Models without LittleBit layers go to the original functions unchanged.
+    """
     if utils_module is None:
         from mlx_lm import utils as utils_module
-    original = utils_module.load_model
-    if hasattr(original, _PATCHED):
-        return
 
-    @functools.wraps(original)
-    def load_model(model_path, *args, **kwargs):
-        if is_littlebit_checkpoint(model_path):
-            return load_littlebit_model(model_path, *args, **kwargs)
-        return original(model_path, *args, **kwargs)
+    original_load = utils_module.load_model
+    if not hasattr(original_load, _PATCHED):
 
-    setattr(load_model, _PATCHED, original)
-    utils_module.load_model = load_model
+        @functools.wraps(original_load)
+        def load_model(model_path, *args, **kwargs):
+            if is_littlebit_checkpoint(model_path):
+                return load_littlebit_model(model_path, *args, **kwargs)
+            return original_load(model_path, *args, **kwargs)
+
+        setattr(load_model, _PATCHED, original_load)
+        utils_module.load_model = load_model
+
+    original_save = getattr(utils_module, "save_model", None)
+    if original_save is not None and not hasattr(original_save, _PATCHED):
+
+        @functools.wraps(original_save)
+        def save_model(save_path, model, *args, **kwargs):
+            from . import api
+
+            if api.has_littlebit_layers(model):
+                return api.save_model(save_path, model, *args, **kwargs)
+            return original_save(save_path, model, *args, **kwargs)
+
+        setattr(save_model, _PATCHED, original_save)
+        utils_module.save_model = save_model
 
 
 def uninstall() -> None:
-    """Restore the original ``mlx_lm.utils.load_model``."""
+    """Restore the original ``mlx_lm.utils.load_model`` and ``save_model``."""
     from mlx_lm import utils
 
-    original = getattr(utils.load_model, _PATCHED, None)
-    if original is not None:
-        utils.load_model = original
+    for name in ("load_model", "save_model"):
+        original = getattr(getattr(utils, name, None), _PATCHED, None)
+        if original is not None:
+            setattr(utils, name, original)

@@ -193,6 +193,11 @@ class TrainableLittleBitLinear(nn.Module):
             W = W + approximation(*(self[n + "_R"] for n in _NAMES))
         return W
 
+    def to_lora(self, r=8, scale=20.0, dropout=0.0):
+        from .lora import LoRALittleBitLinear
+
+        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
+
     def export(self, dtype=mx.bfloat16):
         """Tensors in the format of the PyTorch LittleBitLinear.state_dict()."""
         target = -1.0 if self.eff_bit_target is None else float(self.eff_bit_target)
@@ -281,21 +286,24 @@ def convert_to_trainable(model, config, args, verbose=True):
 
 def export_state(model, dtype=mx.bfloat16):
     """All tensors with the names that the PyTorch LittleBit checkpoints use."""
-    state, prefixes = {}, []
-    modules = dict(model.named_modules())
-    for path, m in modules.items():
-        if not isinstance(m, TrainableLittleBitLinear):
-            continue
-        prefix = path
-        if ".parts." in path:
-            owner_path, idx = path.rsplit(".parts.", 1)
-            prefix = owner_path.rsplit(".", 1)[0] + "." + modules[owner_path].names[int(idx)]
-        prefixes.append(path)
-        state.update({f"{prefix}.{k}": v for k, v in m.export(dtype).items()})
-    for k, v in tree_flatten(model.parameters()):
-        if not any(k.startswith(p + ".") for p in prefixes):
-            state[k] = v.astype(dtype) if mx.issubdtype(v.dtype, mx.floating) else v
-    return state
+    from .api import littlebit_state
+
+    return littlebit_state(model, dtype)
+
+
+def quant_params(args):
+    """The quantization settings that config.json of a LittleBit checkpoint keeps."""
+    return {
+        "quant_func": args.quant_func,
+        "eff_bit": args.eff_bit,
+        "split_dim": args.split_dim,
+        "residual": args.residual,
+        "kv_factor": args.kv_factor,
+        "min_split_dim": args.min_split_dim,
+        "quant_mod": "LittleBitLinear",
+        "use_itq": args.use_itq,
+        "itq_n_iter": args.itq_n_iter,
+    }
 
 
 # Data, grouped as in utils/datautils.py of the PyTorch code.
@@ -421,6 +429,14 @@ def train(args):
     np.random.seed(args.seed)
     model_path = mlx_lm_utils._download(args.model)
     tokenizer = mlx_lm_utils.load_tokenizer(model_path)
+    if args.init_only:
+        model, config = mlx_lm_utils.load_model(model_path)
+        tic = time.perf_counter()
+        convert_to_trainable(model, config, args)
+        print(f"[INFO] Initialization took {time.perf_counter() - tic:.0f} s")
+        save(model, model_path, tokenizer, Path(args.mlx_path), quant_params(args))
+        print(f"[INFO] Saved the initialized (untrained) LittleBit model to {args.mlx_path}")
+        return
     data = load_blocks(args.dataset, tokenizer, args.seq_len, args.data_path)
     print(f"[INFO] {len(data)} blocks of {args.seq_len} tokens")
 
@@ -436,27 +452,10 @@ def train(args):
     s_bb.embed_tokens = t_bb.embed_tokens
     if "lm_head" in student and "lm_head" in teacher:
         student.lm_head = teacher.lm_head
-    student.unfreeze()
-    student.apply_to_modules(lambda k, m: m.freeze() if k.endswith(("embed_tokens", "lm_head")) else None)
-    student.update(
-        tree_map(
-            lambda p: p.astype(mx.float32) if mx.issubdtype(p.dtype, mx.floating) else p,
-            student.trainable_parameters(),
-        )
-    )
-    student.train()
+    from .api import prepare_qat
 
-    quant_params = {
-        "quant_func": args.quant_func,
-        "eff_bit": args.eff_bit,
-        "split_dim": args.split_dim,
-        "residual": args.residual,
-        "kv_factor": args.kv_factor,
-        "min_split_dim": args.min_split_dim,
-        "quant_mod": "LittleBitLinear",
-        "use_itq": args.use_itq,
-        "itq_n_iter": args.itq_n_iter,
-    }
+    prepare_qat(student, only_littlebit=args.only_littlebit)
+    params = quant_params(args)
 
     t_store = add_taps(teacher)
     s_store = add_taps(student, checkpoint=args.grad_checkpoint)
@@ -504,7 +503,7 @@ def train(args):
                 flush=True,
             )
 
-    save(student, model_path, tokenizer, Path(args.mlx_path), quant_params)
+    save(student, model_path, tokenizer, Path(args.mlx_path), params)
     remove_taps(teacher)
     print(f"[INFO] Saved the LittleBit model to {args.mlx_path}")
 
@@ -531,6 +530,10 @@ def main():
     parser.add_argument("--min-split-dim", type=int, default=8)
     parser.add_argument("--use-itq", action="store_true", help="LittleBit-2 joint ITQ initialization.")
     parser.add_argument("--itq-n-iter", type=int, default=50)
+    parser.add_argument("--init-only", action="store_true",
+                        help="Only initialize the LittleBit layers (SVD, ITQ) and save, without training.")
+    parser.add_argument("--only-littlebit", action="store_true",
+                        help="Train only the LittleBit layers; keep the norms frozen too.")
     parser.add_argument("--no-grad-checkpoint", dest="grad_checkpoint", action="store_false")
     parser.add_argument("--steps-per-report", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
@@ -538,4 +541,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Under ``python -m`` this file runs as __main__: use the package's own
+    # classes, so that saving recognizes the LittleBit layers.
+    from mlx_lm_littlebit.train import main as _main
+
+    _main()

@@ -19,6 +19,8 @@ This package adds LittleBit to mlx-lm. It does not change mlx-lm: it depends on 
 - mlx-lm loads LittleBit checkpoints in the format of the PyTorch code: `mlx_lm.load`, `mlx_lm.generate`, `mlx_lm.chat`, `mlx_lm.server` and `mlx_lm.evaluate` work with no other change.
 - Metal kernels multiply directly on the 1-bit packed weights. A Qwen3-8B model at 0.55 bits per weight uses 3.0 GB of weights (1.2 GB with 4-bit embeddings) and decodes at about 33 tokens/s (45 with 4-bit embeddings) on an M4.
 - The `mlx_lm.littlebit` command trains a LittleBit model from a dense model by distillation.
+- `mlx_lm.lora` and `mlx_lm.fuse` fine-tune LittleBit models with LoRA; the fused model stays at 1 bit.
+- `quantize_model`, `prepare_qat`, `unpack_model` and `save_model` are the training steps as building blocks for your own loop.
 
 ### Install
 
@@ -51,7 +53,7 @@ Options in `model_config`:
 
 ### How it connects to mlx-lm
 
-mlx-lm has no plugin interface for quantization methods. The package installs a small `mlx_lm_littlebit.pth` file. When Python starts, it adds an import hook that imports nothing heavy; when `mlx_lm.utils` is imported, the hook wraps `mlx_lm.utils.load_model`. Checkpoints with LittleBit weights (`<path>.U_packed`, `<path>.V_packed` and the scales) load with LittleBit layers; all other checkpoints go to the original function unchanged.
+mlx-lm has no plugin interface for quantization methods. The package installs a small `mlx_lm_littlebit.pth` file. When Python starts, it adds an import hook that imports nothing heavy; when `mlx_lm.utils` is imported, the hook wraps `mlx_lm.utils.load_model` and `mlx_lm.utils.save_model`. Checkpoints with LittleBit weights (`<path>.U_packed`, `<path>.V_packed` and the scales) load with LittleBit layers, and models with LittleBit layers are saved in the layout of the PyTorch checkpoints; everything else goes to the original functions unchanged.
 
 - Turn the hook off: `MLX_LM_LITTLEBIT_DISABLE=1`.
 - Turn it on by hand, for example where `.pth` files are not processed: `import mlx_lm_littlebit; mlx_lm_littlebit.install()`.
@@ -65,13 +67,44 @@ mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path qwen3-0.6b-littlebit \
 
 The command initializes the factors from an SVD of each weight (`--use-itq`: joint ITQ initialization of LittleBit-2), then trains them by distillation from the original model: KL divergence of the logits plus `--l2l-scale` times the mean squared error of the hidden states, as in the PyTorch code. The output has the format of the PyTorch code, so this package and the original LittleBit evaluation both load it.
 
-Main options: `--eff-bit` (target bits per weight), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` or `--data-path <text file>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`. Run `mlx_lm.littlebit --help` for all of them.
+Main options: `--eff-bit` (target bits per weight; with `--residual` the budget covers both pairs and the scales, as in the PyTorch code), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` or `--data-path <text file>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (train only the LittleBit layers, not the norms), `--init-only` (initialize and save, no training). Run `mlx_lm.littlebit --help` for all of them.
 
 On a 16 GB Mac, Qwen3-0.6B trains at a sequence length of 1024 with a peak of about 10 GB. Training to good quality needs hundreds of millions of tokens; for large models, the PyTorch code on GPUs is faster.
 
+### Training in your own loop
+
+The same steps, as functions. The loss and the optimizer are yours:
+
+```python
+import mlx.nn as nn, mlx.optimizers as optim
+from mlx_lm import load
+from mlx_lm_littlebit import prepare_qat, quantize_model, save_model
+
+model, tokenizer = load("Qwen/Qwen3-0.6B")
+params = quantize_model(model, eff_bit=0.55, residual=True, use_itq=True)  # SVD + ITQ init
+prepare_qat(model)  # only_littlebit=True: train the LittleBit layers only
+loss_and_grad = nn.value_and_grad(model, my_loss)
+opt = optim.AdamW(learning_rate=4e-5)
+...
+save_model("out", model)  # PyTorch checkpoint layout; add config.json with `params`
+```
+
+To continue training a saved LittleBit model, load it and call `unpack_model(model)`: the packed layers become trainable again (the signs are kept; the latent values start small, so that they can still flip).
+
+### LoRA fine-tuning
+
+mlx-lm's own LoRA commands work on LittleBit models:
+
+```bash
+mlx_lm.lora --model <littlebit model> --train --data <data> --adapter-path adapters
+mlx_lm.fuse --model <littlebit model> --adapter-path adapters --save-path fused
+```
+
+The adapters train on top of the frozen 1-bit layers (the Metal kernels get a backward pass in training mode). `mlx_lm.fuse` keeps the model at 1 bit: each adapter is saved as a small 16-bit side branch (`<layer>.lora_a`, `<layer>.lora_b`) next to the packed factors, and this package loads it back. The original PyTorch code does not know these two tensors. `mlx_lm.fuse --dequantize` merges the adapters into dense 16-bit layers instead.
+
 ### Validation
 
-This code comes from the [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) port, where it is checked against the original PyTorch code: Qwen3-8B 0.55 bpw gives WikiText-2 perplexity 24.489 (original 24.475), C4 32.091 (32.098) and ARC-Easy 0.444024 (0.444024); training gives the same forward outputs and gradients (error ≤ 1e-6).
+This code comes from the [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) port, where it is checked against the original PyTorch code: Qwen3-8B 0.55 bpw gives WikiText-2 perplexity 24.489 (original 24.475), C4 32.091 (32.098) and ARC-Easy 0.444024 (0.444024); training gives the same forward outputs and gradients (error ≤ 1e-6). The tests check that a PyTorch checkpoint loaded and saved again keeps the same tensor names, shapes, signs and scales.
 
 ### License
 
@@ -88,6 +121,8 @@ Bu paket LittleBit'i mlx-lm'e ekler. mlx-lm'i değiştirmez, ona bağımlıdır.
 - mlx-lm, PyTorch kodunun formatındaki LittleBit checkpoint'lerini yükler: `mlx_lm.load`, `mlx_lm.generate`, `mlx_lm.chat`, `mlx_lm.server` ve `mlx_lm.evaluate` başka bir değişiklik olmadan çalışır.
 - Metal çekirdekleri doğrudan 1-bit paketli ağırlıklar üzerinde çarpım yapar. 0.55 bitlik bir Qwen3-8B modelinin ağırlıkları 3.0 GB tutar (4-bit embedding ile 1.2 GB) ve M4'te saniyede ~33 token üretir (4-bit embedding ile 45).
 - `mlx_lm.littlebit` komutu, yoğun bir modelden distillation ile LittleBit modeli eğitir.
+- `mlx_lm.lora` ve `mlx_lm.fuse` ile LittleBit modelleri LoRA ile ince ayarlanır; birleştirilen model 1 bitte kalır.
+- `quantize_model`, `prepare_qat`, `unpack_model` ve `save_model`, eğitim adımlarını kendi döngünüz için yapı taşları olarak verir.
 
 ### Kurulum
 
@@ -120,7 +155,7 @@ print(generate(model, tokenizer, prompt="Merhaba", max_tokens=50))
 
 ### mlx-lm'e nasıl bağlanır
 
-mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Paket küçük bir `mlx_lm_littlebit.pth` dosyası kurar. Python açılırken bu dosya, ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler. `mlx_lm.utils` içe aktarıldığında kanca `mlx_lm.utils.load_model`'ı sarmalar. LittleBit ağırlıkları (`<path>.U_packed`, `<path>.V_packed` ve ölçekler) olan checkpoint'ler LittleBit katmanlarıyla yüklenir; diğer bütün checkpoint'ler hiç değişmeden orijinal fonksiyona gider.
+mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Paket küçük bir `mlx_lm_littlebit.pth` dosyası kurar. Python açılırken bu dosya, ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler. `mlx_lm.utils` içe aktarıldığında kanca `mlx_lm.utils.load_model` ve `mlx_lm.utils.save_model`'ı sarmalar. LittleBit ağırlıkları (`<path>.U_packed`, `<path>.V_packed` ve ölçekler) olan checkpoint'ler LittleBit katmanlarıyla yüklenir, LittleBit katmanı olan modeller PyTorch checkpoint düzeninde kaydedilir; geri kalan her şey hiç değişmeden orijinal fonksiyonlara gider.
 
 - Kancayı kapatmak için: `MLX_LM_LITTLEBIT_DISABLE=1`.
 - Elle açmak için (örneğin `.pth` dosyalarının işlenmediği bir ortamda): `import mlx_lm_littlebit; mlx_lm_littlebit.install()`.
@@ -134,13 +169,44 @@ mlx_lm.littlebit --model Qwen/Qwen3-0.6B --mlx-path qwen3-0.6b-littlebit \
 
 Komut, çarpanları her ağırlığın SVD'sinden başlatır (`--use-itq`: LittleBit-2'nin ortak ITQ başlatması), sonra orijinal modelden distillation ile eğitir. Kayıp, PyTorch kodundaki gibi logit'ler arasındaki KL ıraksaması + `--l2l-scale` × katman çıktılarının ortalama kare hatasıdır. Çıktı PyTorch kodunun formatındadır; hem bu paket hem orijinal LittleBit değerlendirmesi onu açabilir.
 
-Temel seçenekler: `--eff-bit` (hedef bit/ağırlık), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` ya da `--data-path <metin dosyası>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`. Hepsi için: `mlx_lm.littlebit --help`.
+Temel seçenekler: `--eff-bit` (hedef bit/ağırlık; `--residual` ile bütçe, PyTorch kodundaki gibi iki çifti ve ölçekleri birlikte kapsar), `--residual`, `--use-itq`, `--dataset wikitext2|c4|c4_wiki` ya da `--data-path <metin dosyası>`, `--seq-len`, `--batch-size`, `--grad-accum`, `--learning-rate`, `--epochs`, `--iters`, `--quant-func SmoothSign|STEBinary`, `--only-littlebit` (yalnızca LittleBit katmanlarını eğitir, norm katmanlarını değil), `--init-only` (yalnızca başlatır ve kaydeder, eğitmez). Hepsi için: `mlx_lm.littlebit --help`.
 
 16 GB'lık bir Mac'te Qwen3-0.6B, dizi uzunluğu 1024'te ~10 GB tepe bellekle eğitilir. İyi kaliteye ulaşmak yüz milyonlarca token gerektirir; büyük modeller için GPU'larda orijinal PyTorch kodu daha hızlıdır.
 
+### Kendi döngünüzle eğitim
+
+Aynı adımlar fonksiyon olarak da var. Kayıp fonksiyonu ve optimizer sizin:
+
+```python
+import mlx.nn as nn, mlx.optimizers as optim
+from mlx_lm import load
+from mlx_lm_littlebit import prepare_qat, quantize_model, save_model
+
+model, tokenizer = load("Qwen/Qwen3-0.6B")
+params = quantize_model(model, eff_bit=0.55, residual=True, use_itq=True)  # SVD + ITQ başlatma
+prepare_qat(model)  # only_littlebit=True: yalnızca LittleBit katmanları eğitilir
+loss_and_grad = nn.value_and_grad(model, my_loss)
+opt = optim.AdamW(learning_rate=4e-5)
+...
+save_model("out", model)  # PyTorch checkpoint düzeni; `params` ile bir config.json ekleyin
+```
+
+Kaydedilmiş bir LittleBit modelinin eğitimine devam etmek için modeli yükleyip `unpack_model(model)` çağırın: paketli katmanlar yeniden eğitilebilir hale gelir (işaretler korunur; gizli değerler küçük başlar ki işaretler hâlâ değişebilsin).
+
+### LoRA ile ince ayar
+
+mlx-lm'in kendi LoRA komutları LittleBit modellerinde çalışır:
+
+```bash
+mlx_lm.lora --model <littlebit modeli> --train --data <veri> --adapter-path adapters
+mlx_lm.fuse --model <littlebit modeli> --adapter-path adapters --save-path fused
+```
+
+Adaptörler donmuş 1-bit katmanların üzerinde eğitilir (eğitim modunda Metal çekirdeklerine geri yayılım eklenir). `mlx_lm.fuse` modeli 1 bitte tutar: her adaptör, paketli çarpanların yanında küçük bir 16-bit yan dal (`<katman>.lora_a`, `<katman>.lora_b`) olarak kaydedilir ve bu paket onu geri yükler. Orijinal PyTorch kodu bu iki tensörü tanımaz. `mlx_lm.fuse --dequantize` ise adaptörleri yoğun 16-bit katmanlara gömer.
+
 ### Doğrulama
 
-Bu kod [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) portundan geliyor ve orada orijinal PyTorch koduna karşı kontrol edildi: 0.55 bitlik Qwen3-8B'de WikiText-2 perplexity 24.489 (orijinal 24.475), C4 32.091 (32.098), ARC-Easy 0.444024 (0.444024). Eğitimde ileri geçiş çıktıları ve gradyanlar aynı (hata ≤ 1e-6).
+Bu kod [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) portundan geliyor ve orada orijinal PyTorch koduna karşı kontrol edildi: 0.55 bitlik Qwen3-8B'de WikiText-2 perplexity 24.489 (orijinal 24.475), C4 32.091 (32.098), ARC-Easy 0.444024 (0.444024). Eğitimde ileri geçiş çıktıları ve gradyanlar aynı (hata ≤ 1e-6). Testler, yüklenip yeniden kaydedilen bir PyTorch checkpoint'inin tensör adlarını, şekillerini, işaretlerini ve ölçeklerini koruduğunu da kontrol ediyor.
 
 ### Lisans
 

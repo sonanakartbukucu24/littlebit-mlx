@@ -2,23 +2,34 @@
 
 """LittleBit sub-1-bit quantization for mlx-lm.
 
-After ``pip install mlx-lm-littlebit``, mlx-lm loads LittleBit checkpoints
-(``mlx_lm.load``, ``mlx_lm.generate``, ``mlx_lm.server``, ...) and the
-``mlx_lm.littlebit`` command trains LittleBit models.
+After ``pip install mlx-lm-littlebit``, mlx-lm loads and saves LittleBit
+checkpoints (``mlx_lm.load``, ``mlx_lm.generate``, ``mlx_lm.server``,
+``mlx_lm.lora``, ``mlx_lm.fuse``, ...) and the ``mlx_lm.littlebit`` command
+trains LittleBit models. ``quantize_model``, ``prepare_qat``,
+``unpack_model`` and ``save_model`` are the same steps for your own loop.
 """
 
+from .api import has_littlebit_layers, littlebit_state, prepare_qat, quantize_model, save_model, unpack_model
 from .layers import LittleBitLinear, littlebit_quantize, pack_signs, unpack_signs
 from .loader import install, is_littlebit_checkpoint, load_littlebit_model, uninstall
+from .lora import LoRALittleBitLinear
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "LittleBitLinear",
+    "LoRALittleBitLinear",
+    "has_littlebit_layers",
     "install",
     "is_littlebit_checkpoint",
     "littlebit_quantize",
+    "littlebit_state",
     "load_littlebit_model",
     "pack_signs",
+    "prepare_qat",
+    "quantize_model",
+    "save_model",
     "uninstall",
+    "unpack_model",
     "unpack_signs",
 ]

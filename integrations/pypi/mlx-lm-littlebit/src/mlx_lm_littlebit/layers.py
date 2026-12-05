@@ -72,6 +72,10 @@ def pack_signs(x: mx.array) -> mx.array:
     return (bits << _shifts()).sum(axis=-1).astype(mx.uint32)
 
 
+def _primal(primals):
+    return primals[0] if isinstance(primals, (tuple, list)) else primals
+
+
 def _row(v):
     return v.reshape(-1).astype(mx.float32)
 
@@ -196,7 +200,56 @@ class LittleBitLinear(nn.Module):
         x2 = x.reshape(-1, self.in_features)
         if self.mode == "folded":
             y = (x2 @ self.W_in.T) @ self.W_out.T
-        elif x2.shape[0] <= MAX_GEMV_ROWS:
+        elif self.training:
+            y = self._packed_fn()(x2)
+        else:
+            y = self._packed_forward(x2)
+        y = y.astype(x.dtype)
+        if "bias" in self:
+            y = y + self.bias
+        return y.reshape(*lead, self.out_features)
+
+    def _packed_fn(self):
+        # The Metal kernels have no autodiff. In training mode (model.train(),
+        # as mlx_lm.lora sets it) this gives them the gradient with respect to
+        # the input, so LoRA can train layers before a packed one. The packed
+        # factors and scales are frozen. Inference skips the wrapper.
+        fn = getattr(self, "_fn", None)
+        if fn is None:
+
+            @mx.custom_function
+            def fn(x2):
+                return self._packed_forward(x2)
+
+            @fn.vjp
+            def _vjp(primals, cotangent, output):
+                return self._packed_input_grad(cotangent).astype(_primal(primals).dtype)
+
+            object.__setattr__(self, "_fn", fn)
+        return fn
+
+    def _packed_input_grad(self, cotangent):
+        c = cotangent.astype(mx.float32)[None] * self.u1[:, None, :]
+        g = c @ unpack_signs(self.U_packed, self.split_dim)
+        g = (g * self.v1u2) @ unpack_signs(self.V_packed, self.in_features)
+        return (g * self.v2.astype(mx.float32)).sum(axis=0)
+
+    def dense_weight(self):
+        """The (out, in) weight that the layer applies, in float32."""
+        if self.mode == "folded":
+            return self.W_out.astype(mx.float32) @ self.W_in.astype(mx.float32)
+        Uq = unpack_signs(self.U_packed, self.split_dim) * self.u1[:, :, None]
+        Vq = unpack_signs(self.V_packed, self.in_features) * self.v1u2.transpose(0, 2, 1)
+        return (Uq @ (Vq * self.v2.astype(mx.float32))).sum(axis=0)
+
+    def to_lora(self, r=8, scale=20.0, dropout=0.0):
+        """mlx-lm's ``linear_to_lora_layers`` calls this (``mlx_lm.lora``)."""
+        from .lora import LoRALittleBitLinear
+
+        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
+
+    def _packed_forward(self, x2):
+        if x2.shape[0] <= MAX_GEMV_ROWS:
             xs = x2.astype(self.dtype)[None] * self.v2
             h = binary_gemv(xs, self.V_packed, self.in_features) * self.v1u2
             y = binary_gemv_sum(h, self.U_packed, self.split_dim, self.u1)
@@ -219,10 +272,7 @@ class LittleBitLinear(nn.Module):
                 sum_branches=True,
                 out_dtype=self.dtype,
             )
-        y = y.astype(x.dtype)
-        if "bias" in self:
-            y = y + self.bias
-        return y.reshape(*lead, self.out_features)
+        return y
 
 
 class ConcatLinear(nn.Module):
@@ -296,6 +346,13 @@ def littlebit_quantize(model: nn.Module, weights: dict, config: dict):
     fused = defaultdict(dict)
     for prefix, tensors in layers.items():
         layer = LittleBitLinear.from_checkpoint(tensors, mode=mode, dtype=dtype)
+        if (lora_a := weights.pop(f"{prefix}.lora_a", None)) is not None:
+            # A LoRA adapter fused by this package (the scale is in lora_b).
+            from .lora import LoRALittleBitLinear
+
+            layer = LoRALittleBitLinear(layer, r=lora_a.shape[1], scale=1.0)
+            layer.lora_a = lora_a
+            layer.lora_b = weights.pop(f"{prefix}.lora_b")
         parent, name = _parent(model, prefix)
         if parent is not None and (isinstance(parent, list) or name in parent):
             _set(parent, name, layer)
