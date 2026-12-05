@@ -1,6 +1,6 @@
 littlebit-mlx
 
-An MLX (Apple Silicon) inference port of LittleBit by Samsung Labs:
+An MLX (Apple Silicon) port of LittleBit by Samsung Labs:
   https://github.com/SamsungLabs/LittleBit
 
   LittleBit: Ultra Low-Bit Quantization via Latent Factorization
@@ -16,6 +16,11 @@ licensed under CC BY-NC 4.0. This port is distributed under the same license
 
 Changes from the original: reimplemented for MLX instead of PyTorch/CUDA; a new
 Metal kernel computes the binary matmuls directly from the packed bits; models
-are built with mlx-lm; training (QAT) is not included.
+are built with mlx-lm; quantization-aware training (QAT) and its initialization
+are reimplemented in MLX after the original training code.
 
-Not affiliated with or endorsed by Samsung.
+integrations/mlx-lm/mlx-lm.patch modifies mlx-lm and carries a few lines of
+its source as patch context. mlx-lm is licensed under the MIT License,
+Copyright (c) 2023 Apple Inc.; see https://github.com/ml-explore/mlx-lm.
+
+Not affiliated with or endorsed by Samsung or Apple.
