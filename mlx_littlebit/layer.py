@@ -35,7 +35,7 @@ from typing import Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 
-from .binary import as_uint32
+from .binary import as_uint32, unpack_binary
 from .kernels import MAX_M, binary_matmul as _binary_matmul
 from .kernels import (
     binary_matmul_sum,
@@ -202,6 +202,18 @@ class LittleBitLinear(nn.Module):
             y = y + self["bias"]
         return y
 
+    def dequantized_weight(self) -> mx.array:
+        """Dense ``(output_dims, input_dims)`` weight ``W_out @ W_in``."""
+        return (
+            self["W_out"].astype(mx.float32) @ self["W_in"].astype(mx.float32)
+        )
+
+    def to_lora(self, r: int = 8, scale: float = 20.0, dropout: float = 0.0):
+        """Wrap in a :class:`mlx_littlebit.training.LoRALittleBitLinear`."""
+        from .training import LoRALittleBitLinear
+
+        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
+
     def _extra_repr(self) -> str:
         has_bias = "bias" in self
         return (
@@ -334,6 +346,75 @@ class LittleBitPackedLinear(nn.Module):
             y = y + self.bias.astype(x.dtype)
         return y.reshape(*lead, self.output_dims)
 
+    def unpacked_factors(self):
+        """Return the ``{-1,+1}`` factors per branch (float32)."""
+        factors = []
+        for branch in range(self.branches):
+            U = unpack_binary(
+                self.U_packed[branch].view(mx.int32),
+                (self.output_dims, self.split_dim),
+            )
+            V = unpack_binary(
+                self.V_packed[branch].view(mx.int32),
+                (self.split_dim, self.input_dims),
+            )
+            factors.append(
+                dict(
+                    U=U,
+                    V=V,
+                    u1=self.u1[branch].astype(mx.float32),
+                    v1u2=self.v1u2[branch].astype(mx.float32),
+                    v2=self.v2[branch].astype(mx.float32),
+                )
+            )
+        return factors
+
+    def dequantized_weight(self) -> mx.array:
+        """Dense ``(output_dims, input_dims)`` weight implied by the bits."""
+        W = None
+        for f in self.unpacked_factors():
+            W_in = f["V"] * f["v2"][None, :]
+            W_out = f["u1"][:, None] * f["U"] * f["v1u2"][None, :]
+            term = W_out @ W_in
+            W = term if W is None else W + term
+        return W
+
+    def to_trainable(self):
+        """Convert to a trainable :class:`LittleBitTrainableLinear`.
+
+        The packed bits become the initial latent factors (so binarization is
+        a no-op at first), and the fused ``v1*u2`` scale is split as
+        ``v1 = v1*u2``, ``u2 = 1``.
+        """
+        from .training import LittleBitTrainableLinear
+
+        layer = LittleBitTrainableLinear(
+            input_dims=self.input_dims,
+            output_dims=self.output_dims,
+            split_dim=self.split_dim,
+            residual=self.residual,
+            dtype=self.dtype,
+            bias="bias" in self,
+            quantize_on_forward=True,
+        )
+        for branch, f in enumerate(self.unpacked_factors()):
+            sfx = "_R" if branch else ""
+            setattr(layer, f"U{sfx}", f["U"])
+            setattr(layer, f"V{sfx}", f["V"])
+            setattr(layer, f"u1{sfx}", f["u1"])
+            setattr(layer, f"u2{sfx}", mx.ones((self.split_dim,)))
+            setattr(layer, f"v1{sfx}", f["v1u2"])
+            setattr(layer, f"v2{sfx}", f["v2"])
+        if "bias" in self:
+            layer.bias = self.bias
+        return layer
+
+    def to_lora(self, r: int = 8, scale: float = 20.0, dropout: float = 0.0):
+        """Wrap in a :class:`mlx_littlebit.training.LoRALittleBitLinear`."""
+        from .training import LoRALittleBitLinear
+
+        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
+
     def _extra_repr(self) -> str:
         has_bias = "bias" in self
         return (
@@ -359,6 +440,15 @@ class FusedLittleBitPackedLinear(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         return mx.concatenate([layer(x) for layer in self.layers], axis=-1)
+
+    def dequantized_weight(self) -> mx.array:
+        """Concatenated dense weight of all sub-projections."""
+        return mx.concatenate(
+            [layer.dequantized_weight() for layer in self.layers], axis=0
+        )
+
+    # No ``to_lora`` here: the sub-layers expose it, so stock mlx-lm adapts
+    # them individually and a fused container is not wrapped twice.
 
     def _extra_repr(self) -> str:
         dims = [l.output_dims for l in self.layers]

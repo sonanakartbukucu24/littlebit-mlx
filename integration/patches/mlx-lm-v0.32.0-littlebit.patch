@@ -23,10 +23,10 @@ index 0000000..5376375
 +Check the upstream terms before redistributing this tree or LittleBit weights.
 diff --git a/mlx_lm/littlebit/__init__.py b/mlx_lm/littlebit/__init__.py
 new file mode 100644
-index 0000000..1b018c9
+index 0000000..e7dac61
 --- /dev/null
 +++ b/mlx_lm/littlebit/__init__.py
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,97 @@
 +"""First-class LittleBit checkpoint support for mlx-lm.
 +
 +LittleBit (Samsung Labs) stores quantized linears as bit-packed binary latent
@@ -40,6 +40,35 @@ index 0000000..1b018c9
 +LittleBit; see ``NOTICE-littlebit.md`` at the repository root.
 +"""
 +
++from .training import (
++    LittleBitTrainableLinear,
++    LoRALittleBitLinear,
++    apply_lora,
++    binarize,
++    binarize_ste,
++    fit_scales,
++    init_factors,
++    littlebit_state,
++    prepare_qat,
++    quantize_model,
++    randomized_svd,
++    remove_lora_layers,
++    save_littlebit_checkpoint,
++    set_qat,
++    split_dim_for_bitrate,
++    trainable_parameter_count,
++    unpack_model,
++)
++from .api import (
++    dequantize_model,
++    has_littlebit_layers,
++    is_littlebit_mode,
++    load,
++    load_model,
++    quantize_model,
++    save,
++    save_model,
++)
 +from .binary import as_uint32, pack_binary, unpack_binary
 +from .convert import convert_to_dense
 +from .layer import (
@@ -58,6 +87,28 @@ index 0000000..1b018c9
 +)
 +
 +__all__ = [
++    "dequantize_model",
++    "has_littlebit_layers",
++    "is_littlebit_mode",
++    "load",
++    "load_model",
++    "save",
++    "save_model",
++    "LittleBitTrainableLinear",
++    "LoRALittleBitLinear",
++    "apply_lora",
++    "binarize",
++    "binarize_ste",
++    "fit_scales",
++    "init_factors",
++    "littlebit_state",
++    "prepare_qat",
++    "quantize_model",
++    "randomized_svd",
++    "remove_lora_layers",
++    "set_qat",
++    "split_dim_for_bitrate",
++    "trainable_parameter_count",
 +    "LittleBitLinear",
 +    "LittleBitPackedLinear",
 +    "FusedLittleBitPackedLinear",
@@ -73,6 +124,307 @@ index 0000000..1b018c9
 +    "prepare_littlebit_model",
 +    "load_littlebit_model",
 +]
+diff --git a/mlx_lm/littlebit/api.py b/mlx_lm/littlebit/api.py
+new file mode 100644
+index 0000000..96236e4
+--- /dev/null
++++ b/mlx_lm/littlebit/api.py
+@@ -0,0 +1,295 @@
++"""Drop-in entry points that dispatch on the model/checkpoint contents.
++
++The rest of the package implements LittleBit-specific machinery.  This module
++is the user-facing layer: it exposes the *same names* as MLX / mlx-lm
++(``load``, ``load_model``, ``save``, ``save_model``, ``quantize_model``,
++``dequantize_model``) and decides what to do by looking at the model or the
++checkpoint:
++
++* checkpoint has ``littlebit_config.json`` / LittleBit tensors -> LittleBit
++  loader,
++* model contains :class:`LittleBitTrainableLinear` /
++  :class:`LittleBitPackedLinear` layers -> LittleBit serializer,
++* anything else -> the original mlx-lm implementation, unchanged.
++
++That keeps ``mlx_lm.save``, ``mlx_lm.load`` and friends working without a
++parallel ``save_littlebit_checkpoint`` API.
++"""
++
++from pathlib import Path
++from typing import Any, Callable, Dict, Optional, Tuple
++
++import mlx.core as mx
++import mlx.nn as nn
++
++from .layer import LittleBitPackedLinear
++from .loading import is_littlebit_checkpoint, load_littlebit_model
++from .training import (
++    has_littlebit_layers,
++    littlebit_state,
++    quantize_model as _quantize_littlebit_model,
++    save_littlebit_checkpoint as _save_littlebit_checkpoint,
++    unpack_model as _unpack_littlebit_model,
++)
++
++__all__ = [
++    "dequantize_model",
++    "has_littlebit_layers",
++    "is_littlebit_mode",
++    "load",
++    "load_model",
++    "quantize_model",
++    "save",
++    "save_model",
++]
++
++
++_LITTLEBIT_MODES = {"littlebit", "little-bit", "little_bit", "lb"}
++
++
++def is_littlebit_mode(mode) -> bool:
++    """``True`` for ``mode="littlebit"`` (and its spelling variants)."""
++    return str(mode or "").strip().lower() in _LITTLEBIT_MODES
++
++
++def _upstream(name: str):
++    """Return the original mlx-lm function even after :func:`patch`."""
++    import mlx_lm.utils as utils
++
++    originals = getattr(utils, "_mlx_littlebit_originals", None)
++    if originals and name in originals:
++        return originals[name]
++    return getattr(utils, name)
++
++
++# ---------------------------------------------------------------------------
++# Load
++# ---------------------------------------------------------------------------
++def load_model(
++    model_path,
++    lazy: bool = False,
++    strict: bool = True,
++    model_config: Optional[dict] = None,
++    get_model_classes: Optional[Callable[[dict], Tuple[Any, Any]]] = None,
++    trust_remote_code: bool = False,
++    **kwargs,
++):
++    """``mlx_lm.utils.load_model`` that recognizes LittleBit checkpoints."""
++    if is_littlebit_checkpoint(model_path, model_config):
++        return load_littlebit_model(
++            model_path,
++            lazy=lazy,
++            strict=strict,
++            model_config=model_config,
++            get_model_classes=get_model_classes,
++            trust_remote_code=trust_remote_code,
++            **kwargs,
++        )
++    call_kwargs = dict(
++        lazy=lazy,
++        strict=strict,
++        model_config=model_config,
++        trust_remote_code=trust_remote_code,
++        **kwargs,
++    )
++    # The original's get_model_classes has a real default; passing None would
++    # override it, so only forward an explicit override.
++    if get_model_classes is not None:
++        call_kwargs["get_model_classes"] = get_model_classes
++    return _upstream("load_model")(model_path, **call_kwargs)
++
++
++def load(path_or_hf_repo, *args, **kwargs):
++    """``mlx_lm.load`` with transparent LittleBit detection."""
++    try:
++        from .patch import patch_mlx_lm
++    except ImportError:  # embedded in mlx-lm: load_model is already native
++        patch_mlx_lm = None
++    if patch_mlx_lm is not None:
++        patch_mlx_lm()
++    import mlx_lm
++
++    return mlx_lm.load(path_or_hf_repo, *args, **kwargs)
++
++
++# ---------------------------------------------------------------------------
++# Save
++# ---------------------------------------------------------------------------
++def save_model(
++    save_path,
++    model: nn.Module,
++    *,
++    donate_model: bool = False,
++    dtype: mx.Dtype = mx.bfloat16,
++) -> None:
++    """``mlx_lm.utils.save_model`` that serializes LittleBit models correctly.
++
++    A model with LittleBit layers is written in the HF LittleBit layout
++    (``U_packed``/``V_packed`` + ``littlebit_config.json``); any other model is
++    handed to the original mlx-lm implementation untouched.
++    """
++    if has_littlebit_layers(model):
++        _save_littlebit_checkpoint(
++            save_path, model, dtype=dtype, donate_model=donate_model
++        )
++        return
++    import inspect
++
++    original = _upstream("save_model")
++    params = inspect.signature(original).parameters
++    if "donate_model" in params:
++        return original(save_path, model, donate_model=donate_model)
++    return original(save_path, model)
++
++
++def save(
++    dst_path,
++    src_path_or_repo,
++    model: nn.Module,
++    tokenizer,
++    config: Dict[str, Any],
++    donate_model: bool = True,
++):
++    """``mlx_lm.save`` with transparent LittleBit support.
++
++    The weight writing is delegated to :func:`save_model` (patched into
++    ``mlx_lm.utils``), so the directory layout, ``config.json`` and tokenizer
++    handling stay identical to mlx-lm's.
++    """
++    try:
++        from .patch import patch_mlx_lm
++    except ImportError:  # embedded in mlx-lm: save_model is already native
++        patch_mlx_lm = None
++    if patch_mlx_lm is not None:
++        patch_mlx_lm()
++    return _upstream("save")(
++        dst_path,
++        src_path_or_repo,
++        model,
++        tokenizer,
++        config,
++        donate_model=donate_model,
++    )
++
++
++# ---------------------------------------------------------------------------
++# Quantize / dequantize
++# ---------------------------------------------------------------------------
++def quantize_model(
++    model: nn.Module,
++    config: Optional[dict] = None,
++    group_size: Optional[int] = None,
++    bits: Optional[int] = None,
++    mode: str = "affine",
++    quant_predicate=None,
++    *,
++    eff_bit: Optional[float] = None,
++    split_dim: Optional[int] = None,
++    residual: bool = False,
++    min_split_dim: int = 32,
++    dtype: mx.Dtype = mx.bfloat16,
++    scale_iters: int = 4,
++    seed: int = 0,
++    quantize_on_forward: bool = True,
++    skip_lm_head: bool = True,
++    include=None,
++    exclude=None,
++):
++    """``mlx_lm.utils.quantize_model`` with explicit LittleBit dispatch.
++
++    ``mode`` follows mlx-lm's quantization-mode argument:
++
++    * ``mode="littlebit"`` (or ``"little-bit"``/``"little_bit"``/``"lb"``)
++      selects the LittleBit path.  ``eff_bit`` / ``split_dim`` / ``residual``
++      may also come from a ``config`` dict, e.g.
++      ``quantize_model(model, {"eff_bit": 0.55, "residual": True}, None, None,
++      mode="littlebit")``.
++    * any other ``mode`` with ``config`` and/or ``bits`` forwards to mlx-lm's
++      original quantizer unchanged.
++    * no mode/config/bits (the convenience form) still defaults to LittleBit,
++      matching earlier ``mlx_littlebit`` releases.
++
++    Both paths return ``(model, config)`` so call sites do not branch.
++    """
++    littlebit = is_littlebit_mode(mode)
++
++    if not littlebit and (config is not None or bits is not None):
++        return _upstream("quantize_model")(
++            model,
++            config,
++            group_size,
++            bits,
++            mode=mode,
++            quant_predicate=quant_predicate,
++        )
++
++    if isinstance(config, dict):
++        eff_bit = eff_bit if eff_bit is not None else config.get("eff_bit")
++        split_dim = split_dim if split_dim is not None else config.get("split_dim")
++        residual = residual or bool(config.get("residual", False))
++        min_split_dim = config.get("min_split_dim", min_split_dim)
++
++    from dataclasses import asdict, is_dataclass
++
++    infos = _quantize_littlebit_model(
++        model,
++        split_dim=split_dim,
++        eff_bit=0.55 if eff_bit is None else eff_bit,
++        residual=residual,
++        min_split_dim=min_split_dim,
++        dtype=dtype,
++        scale_iters=scale_iters,
++        seed=seed,
++        quantize_on_forward=quantize_on_forward,
++        skip_lm_head=skip_lm_head,
++        include=include,
++        exclude=exclude,
++    )
++    splits = sorted({info["split_dim"] for info in infos})
++    out_config = {
++        "mode": "littlebit",
++        "quant_func": "LittleBitLinear",
++        "quant_mod": "LittleBitLinear",
++        "eff_bit": (
++            round(
++                sum(
++                    info["split_dim"]
++                    * (info["in_features"] + info["out_features"])
++                    / (info["in_features"] * info["out_features"])
++                    for info in infos
++                )
++                / len(infos),
++                4,
++            )
++            if infos
++            else 0.0
++        ),
++        "split_dim": splits[0] if len(splits) == 1 else splits,
++        "residual": residual,
++        "converted_layers": len(infos),
++        "layers": infos,
++    }
++    args = getattr(model, "args", None)
++    if is_dataclass(args):
++        out_config.update(asdict(args))
++    return model, out_config
++
++
++def dequantize_model(model: nn.Module) -> nn.Module:
++    """``mlx_lm.utils.dequantize_model`` with LittleBit support.
++
++    Packed LittleBit factors become trainable (dense low-rank) LittleBit
++    layers; standard quantized layers in the same model are still dequantized
++    by mlx-lm's original implementation.
++    """
++    if any(
++        isinstance(module, LittleBitPackedLinear)
++        for _, module in model.named_modules()
++    ):
++        _unpack_littlebit_model(model)
++    if any(
++        isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding))
++        for _, module in model.named_modules()
++    ):
++        model = _upstream("dequantize_model")(model)
++    return model
 diff --git a/mlx_lm/littlebit/binary.py b/mlx_lm/littlebit/binary.py
 new file mode 100644
 index 0000000..d9eb2a0
@@ -957,10 +1309,10 @@ index 0000000..534ecc5
 +]
 diff --git a/mlx_lm/littlebit/layer.py b/mlx_lm/littlebit/layer.py
 new file mode 100644
-index 0000000..9f9f5c8
+index 0000000..a083498
 --- /dev/null
 +++ b/mlx_lm/littlebit/layer.py
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,465 @@
 +"""LittleBit inference layers and factor folding for MLX.
 +
 +A LittleBit linear layer replaces a dense weight ``W`` with two binarized
@@ -998,7 +1350,7 @@ index 0000000..9f9f5c8
 +import mlx.core as mx
 +import mlx.nn as nn
 +
-+from .binary import as_uint32
++from .binary import as_uint32, unpack_binary
 +from .kernels import MAX_M, binary_matmul as _binary_matmul
 +from .kernels import (
 +    binary_matmul_sum,
@@ -1165,6 +1517,18 @@ index 0000000..9f9f5c8
 +            y = y + self["bias"]
 +        return y
 +
++    def dequantized_weight(self) -> mx.array:
++        """Dense ``(output_dims, input_dims)`` weight ``W_out @ W_in``."""
++        return (
++            self["W_out"].astype(mx.float32) @ self["W_in"].astype(mx.float32)
++        )
++
++    def to_lora(self, r: int = 8, scale: float = 20.0, dropout: float = 0.0):
++        """Wrap in a :class:`mlx_littlebit.training.LoRALittleBitLinear`."""
++        from .training import LoRALittleBitLinear
++
++        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
++
 +    def _extra_repr(self) -> str:
 +        has_bias = "bias" in self
 +        return (
@@ -1297,6 +1661,75 @@ index 0000000..9f9f5c8
 +            y = y + self.bias.astype(x.dtype)
 +        return y.reshape(*lead, self.output_dims)
 +
++    def unpacked_factors(self):
++        """Return the ``{-1,+1}`` factors per branch (float32)."""
++        factors = []
++        for branch in range(self.branches):
++            U = unpack_binary(
++                self.U_packed[branch].view(mx.int32),
++                (self.output_dims, self.split_dim),
++            )
++            V = unpack_binary(
++                self.V_packed[branch].view(mx.int32),
++                (self.split_dim, self.input_dims),
++            )
++            factors.append(
++                dict(
++                    U=U,
++                    V=V,
++                    u1=self.u1[branch].astype(mx.float32),
++                    v1u2=self.v1u2[branch].astype(mx.float32),
++                    v2=self.v2[branch].astype(mx.float32),
++                )
++            )
++        return factors
++
++    def dequantized_weight(self) -> mx.array:
++        """Dense ``(output_dims, input_dims)`` weight implied by the bits."""
++        W = None
++        for f in self.unpacked_factors():
++            W_in = f["V"] * f["v2"][None, :]
++            W_out = f["u1"][:, None] * f["U"] * f["v1u2"][None, :]
++            term = W_out @ W_in
++            W = term if W is None else W + term
++        return W
++
++    def to_trainable(self):
++        """Convert to a trainable :class:`LittleBitTrainableLinear`.
++
++        The packed bits become the initial latent factors (so binarization is
++        a no-op at first), and the fused ``v1*u2`` scale is split as
++        ``v1 = v1*u2``, ``u2 = 1``.
++        """
++        from .training import LittleBitTrainableLinear
++
++        layer = LittleBitTrainableLinear(
++            input_dims=self.input_dims,
++            output_dims=self.output_dims,
++            split_dim=self.split_dim,
++            residual=self.residual,
++            dtype=self.dtype,
++            bias="bias" in self,
++            quantize_on_forward=True,
++        )
++        for branch, f in enumerate(self.unpacked_factors()):
++            sfx = "_R" if branch else ""
++            setattr(layer, f"U{sfx}", f["U"])
++            setattr(layer, f"V{sfx}", f["V"])
++            setattr(layer, f"u1{sfx}", f["u1"])
++            setattr(layer, f"u2{sfx}", mx.ones((self.split_dim,)))
++            setattr(layer, f"v1{sfx}", f["v1u2"])
++            setattr(layer, f"v2{sfx}", f["v2"])
++        if "bias" in self:
++            layer.bias = self.bias
++        return layer
++
++    def to_lora(self, r: int = 8, scale: float = 20.0, dropout: float = 0.0):
++        """Wrap in a :class:`mlx_littlebit.training.LoRALittleBitLinear`."""
++        from .training import LoRALittleBitLinear
++
++        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
++
 +    def _extra_repr(self) -> str:
 +        has_bias = "bias" in self
 +        return (
@@ -1322,6 +1755,15 @@ index 0000000..9f9f5c8
 +
 +    def __call__(self, x: mx.array) -> mx.array:
 +        return mx.concatenate([layer(x) for layer in self.layers], axis=-1)
++
++    def dequantized_weight(self) -> mx.array:
++        """Concatenated dense weight of all sub-projections."""
++        return mx.concatenate(
++            [layer.dequantized_weight() for layer in self.layers], axis=0
++        )
++
++    # No ``to_lora`` here: the sub-layers expose it, so stock mlx-lm adapts
++    # them individually and a fused container is not wrapped twice.
 +
 +    def _extra_repr(self) -> str:
 +        dims = [l.output_dims for l in self.layers]
@@ -2074,8 +2516,1143 @@ index 0000000..6e24e11
 +    "prepare_littlebit_model",
 +    "load_littlebit_model",
 +]
+diff --git a/mlx_lm/littlebit/training.py b/mlx_lm/littlebit/training.py
+new file mode 100644
+index 0000000..af03b52
+--- /dev/null
++++ b/mlx_lm/littlebit/training.py
+@@ -0,0 +1,1129 @@
++"""Quantization, QAT and LoRA building blocks for LittleBit.
++
++The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
++the binary factors are packed ``uint32`` and evaluated by Metal kernels, so
++they cannot be trained.  This module adds the missing half of the lifecycle:
++
++* :class:`LittleBitTrainableLinear` -- a LittleBit linear whose latent factors
++  and four scale vectors are ordinary ``mlx.core`` parameters.  In QAT mode the
++  factors are binarized in the forward pass with a straight-through estimator
++  (STE), so gradients flow through ``sign`` as if it were the identity.
++* :func:`quantize_model` -- replace ``nn.Linear`` leaves of any MLX model with
++  trainable LittleBit layers, initialized from a truncated (randomized) SVD.
++* :func:`prepare_qat` / :func:`set_qat` -- freeze the dense model and
++  unfreeze only the LittleBit factors/scales, so ``nn.value_and_grad`` and any
++  ``mlx.optimizers`` optimizer work unchanged.
++* :class:`LoRALittleBitLinear` + ``to_lora()`` on the base layers -- adapters
++  that the stock ``mlx_lm.tuner.utils.linear_to_lora_layers`` discovers through
++  its ``hasattr(layer, "to_lora")`` hook.
++* :func:`save_littlebit_checkpoint` -- serialize a (QAT-)trained model in the
++  Hugging Face LittleBit layout (``U_packed``/``V_packed`` + scales), which
++  this project's loader and the reference trainer both understand.
++
++Nothing here is a monolithic "QAT function": these are the pieces you compose
++with MLX's normal training loop.  A minimal sketch::
++
++    model, tokenizer = mlx_lm.load("dense-model")
++    quantize_model(model, eff_bit=0.55, residual=True)
++    prepare_qat(model)
++
++    def loss_fn(model, batch):
++        logits = model(batch[:, :-1])
++        return mx.mean(nn.losses.cross_entropy(logits, batch[:, 1:]))
++
++    value_and_grad = nn.value_and_grad(model, loss_fn)
++    optimizer = optim.AdamW(learning_rate=1e-4)
++    loss, grads = value_and_grad(model, batch)
++    optimizer.update(model, grads)
++    mx.eval(model.parameters(), optimizer.state)
++
++    save_littlebit_checkpoint(model, "littlebit-out", config=model.args)
++"""
++
++import dataclasses
++import json
++import math
++import shutil
++import time
++from pathlib import Path
++from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
++
++import mlx.core as mx
++import mlx.nn as nn
++from mlx.utils import tree_flatten, tree_map, tree_unflatten
++
++from .binary import as_uint32, pack_binary, unpack_binary
++from .layer import (
++    FusedLittleBitPackedLinear,
++    LittleBitLinear,
++    LittleBitPackedLinear,
++)
++
++_FACTOR_KEYS = ("U", "V")
++_SCALE_KEYS = ("u1", "u2", "v1", "v2")
++_LEAF_NAMES = ("U", "V", "u1", "u2", "v1", "v2", "bias")
++_ONE = 1.0
++_EPS = 1e-8
++
++_FUSED_TO_SPLIT = {
++    "qkv_proj": ("q_proj", "k_proj", "v_proj"),
++    "W_pack": ("q_proj", "k_proj", "v_proj"),
++    "c_attn": ("q_proj", "k_proj", "v_proj"),
++    "gate_up_proj": ("gate_proj", "up_proj"),
++}
++
++_COPY_FILES = (
++    "tokenizer.json",
++    "tokenizer_config.json",
++    "special_tokens_map.json",
++    "vocab.json",
++    "merges.txt",
++    "added_tokens.json",
++    "tokenizer.model",
++    "chat_template.jinja",
++)
++
++
++# ---------------------------------------------------------------------------
++# Straight-through binarization
++# ---------------------------------------------------------------------------
++def binarize_ste(x: mx.array) -> mx.array:
++    """Binarize to ``{-1, +1}`` with a straight-through gradient.
++
++    Forward is ``where(x >= 0, 1, -1)`` (``0`` maps to ``+1`` like the
++    reference packer); backward is the identity, so ``dL/dx`` is whatever the
++    binarization-free computation would produce.
++    """
++    q = mx.where(x >= 0, mx.ones_like(x), -mx.ones_like(x))
++    return x + mx.stop_gradient(q - x)
++
++
++def binarize(x: mx.array) -> mx.array:
++    """Deterministic ``{-1, +1}`` binarization (no gradient)."""
++    return mx.where(x >= 0, mx.ones_like(x), -mx.ones_like(x))
++
++
++# ---------------------------------------------------------------------------
++# Initialization: truncated / randomized SVD + scale fitting
++# ---------------------------------------------------------------------------
++def randomized_svd(
++    W: mx.array,
++    rank: int,
++    oversample: int = 8,
++    power_iters: int = 2,
++    seed: int = 0,
++) -> Tuple[mx.array, mx.array, mx.array]:
++    """Approximate ``W ~= U diag(S) Vt`` with a rank-``rank`` randomized SVD.
++
++    MLX's linear-algebra ops run on the CPU stream only; the expensive parts
++    here are matmuls (GPU) plus a QR of ``(m, rank+oversample)`` and an SVD of
++    ``(rank+oversample, n)``, which are far cheaper than a full SVD of a
++    square transformer weight.
++    """
++    W = W.astype(mx.float32)
++    m, n = W.shape
++    k = max(1, min(rank + oversample, m, n))
++    key = mx.random.key(seed)
++    omega = mx.random.normal((n, k), key=key)
++    Y = W @ omega
++    for _ in range(power_iters):
++        Y = W @ (W.T @ Y)
++    Q, _ = mx.linalg.qr(Y, stream=mx.cpu)
++    B = Q.T @ W
++    Ub, S, Vt = mx.linalg.svd(B, stream=mx.cpu)
++    r = min(rank, S.shape[0])
++    U = Q @ Ub[:, :r]
++    return U, S[:r], Vt[:r, :]
++
++
++def fit_scales(
++    target: mx.array,
++    signs: mx.array,
++    iters: int = 4,
++) -> Tuple[mx.array, mx.array]:
++    """Fit ``target ~= row_scale[:, None] * signs * col_scale[None, :]``.
++
++    Alternating least squares for the two positive scale vectors with the
++    ``{-1, +1}`` pattern held fixed (the reference LittleBit initialization
++    does the same kind of per-channel scale search).
++    """
++    target = target.astype(mx.float32)
++    signs = signs.astype(mx.float32)
++    abs_t = mx.abs(target)
++    col = mx.mean(abs_t, axis=0) + _EPS
++    mean_col = mx.mean(col)
++    row = mx.mean(abs_t, axis=1) / (mean_col + _EPS) + _EPS
++    for _ in range(iters):
++        row = mx.sum(target * signs * col[None, :], axis=1) / (
++            mx.sum(col * col) + _EPS
++        )
++        row = mx.maximum(row, _EPS)
++        col = mx.sum(target * signs * row[:, None], axis=0) / (
++            mx.sum(row * row) + _EPS
++        )
++        col = mx.maximum(col, _EPS)
++    return row, col
++
++
++def split_dim_for_bitrate(
++    out_dims: int,
++    in_dims: int,
++    eff_bit: float = 0.55,
++    min_split_dim: int = 32,
++    multiple_of: int = 32,
++) -> int:
++    """Pick ``split_dim`` so the packed factors cost ~``eff_bit`` bits/weight.
++
++    With binary factors the storage is ``split * (out + in)`` bits, i.e.
++    ``split * (out + in) / (out * in)`` bits per weight, plus scale vectors.
++    """
++    capacity = min(out_dims, in_dims)
++    s = int(round(eff_bit * out_dims * in_dims / max(out_dims + in_dims, 1)))
++    s = max(min_split_dim, min(s, capacity))
++    if multiple_of > 1:
++        rounded = int(round(s / multiple_of)) * multiple_of
++        s = min(max(rounded, multiple_of), capacity)
++    return max(1, s)
++
++
++def init_factors(
++    weight: mx.array,
++    split_dim: int,
++    residual: bool = False,
++    dtype: mx.Dtype = mx.bfloat16,
++    scale_iters: int = 4,
++    seed: int = 0,
++) -> Dict[str, mx.array]:
++    """Initialize LittleBit factors for a dense ``(out, in)`` weight.
++
++    The latents are the continuous SVD factors ``A @ B ~= W`` (truncated at
++    ``split_dim``), so disabling QAT gives the low-rank approximation while
++    enabling it binarizes the same latents with the fitted scales.  When
++    ``residual`` is set, the SVD is repeated on ``W - A @ B``.
++    """
++    W = weight.astype(mx.float32)
++    out_dims, in_dims = W.shape
++    split_dim = int(min(split_dim, min(out_dims, in_dims)))
++
++    data: Dict[str, mx.array] = {}
++    approx = mx.zeros_like(W)
++    for branch in (0, 1) if residual else (0,):
++        target = W - approx
++        A, S, B = randomized_svd(target, split_dim, seed=seed + branch)
++        sqrt_s = mx.sqrt(mx.maximum(S, 0.0))
++        A = A * sqrt_s[None, :]
++        B = sqrt_s[:, None] * B
++
++        qa = binarize(A)
++        qb = binarize(B)
++        u1, u2 = fit_scales(A, qa, iters=scale_iters)
++        v1, v2 = fit_scales(B, qb, iters=scale_iters)
++
++        sfx = "_R" if branch else ""
++        data[f"U{sfx}"] = A.astype(dtype)
++        data[f"V{sfx}"] = B.astype(dtype)
++        data[f"u1{sfx}"] = u1
++        data[f"u2{sfx}"] = u2
++        data[f"v1{sfx}"] = v1
++        data[f"v2{sfx}"] = v2
++
++        approx = approx + (u1[:, None] * qa * u2[None, :]) @ (
++            v1[:, None] * qb * v2[None, :]
++        )
++        del target, A, B, S, qa, qb
++    return data
++
++
++# ---------------------------------------------------------------------------
++# Trainable layer
++# ---------------------------------------------------------------------------
++class LittleBitTrainableLinear(nn.Module):
++    """LittleBit linear with trainable latent factors and scales.
++
++    In QAT mode (``quantize_on_forward=True``, the default) the forward is::
++
++        y = u1 * ( (x * v2) @ binarize(V).T * (v1 * u2) @ binarize(U).T )
++
++    where ``binarize`` uses the straight-through estimator.  With QAT
++    disabled it evaluates the plain low-rank pair ``x @ V.T @ U.T``, which is
++    the SVD initialization; this is useful for a short low-rank warm-up before
++    turning binarization on with :func:`set_qat`.
++
++    The optional residual branch is summed in the forward pass.
++
++    Parameters are named ``U``, ``V``, ``u1``, ``u2``, ``v1``, ``v2`` (plus
++    ``_R`` for the residual branch) so ``model.freeze()`` / ``unfreeze()`` and
++    ``mlx.optimizers`` work without special cases.
++    """
++
++    def __init__(
++        self,
++        input_dims: int,
++        output_dims: int,
++        split_dim: int,
++        residual: bool = False,
++        dtype: mx.Dtype = mx.bfloat16,
++        bias: bool = True,
++        quantize_on_forward: bool = True,
++    ) -> None:
++        super().__init__()
++        self.input_dims = input_dims
++        self.output_dims = output_dims
++        self.split_dim = split_dim
++        self.branches = 2 if residual else 1
++        self.dtype = dtype
++        self.quantize_on_forward = quantize_on_forward
++
++        scale = 1.0 / math.sqrt(max(input_dims, 1))
++        for branch in range(self.branches):
++            sfx = "_R" if branch else ""
++            setattr(
++                self, f"U{sfx}",
++                mx.random.normal((output_dims, split_dim)) * scale,
++            )
++            setattr(
++                self, f"V{sfx}",
++                mx.random.normal((split_dim, input_dims)) * scale,
++            )
++            setattr(self, f"u1{sfx}", mx.ones((output_dims,)))
++            setattr(self, f"u2{sfx}", mx.ones((split_dim,)))
++            setattr(self, f"v1{sfx}", mx.ones((split_dim,)))
++            setattr(self, f"v2{sfx}", mx.ones((input_dims,)))
++        if bias:
++            self.bias = mx.zeros((output_dims,), dtype=dtype)
++
++    @property
++    def residual(self) -> bool:
++        return self.branches == 2
++
++    # -- math ---------------------------------------------------------------
++    def _branch(
++        self,
++        sfx: str,
++        quantized: bool,
++    ) -> Tuple[mx.array, mx.array]:
++        U = self[f"U{sfx}"]
++        V = self[f"V{sfx}"]
++        if quantized:
++            U = binarize_ste(U)
++            V = binarize_ste(V)
++            u1 = self[f"u1{sfx}"].astype(mx.float32)
++            u2 = self[f"u2{sfx}"].astype(mx.float32)
++            v1 = self[f"v1{sfx}"].astype(mx.float32)
++            v2 = self[f"v2{sfx}"].astype(mx.float32)
++            W_in = v1[:, None] * V * v2[None, :]
++            W_out = u1[:, None] * U * u2[None, :]
++        else:
++            # Low-rank warm-up: the SVD pair carries the magnitudes itself.
++            W_in = V
++            W_out = U
++        return W_in, W_out
++
++    def __call__(self, x: mx.array) -> mx.array:
++        quantized = bool(self.quantize_on_forward)
++        W_in, W_out = self._branch("", quantized)
++        xd = x.astype(W_in.dtype)
++        y = (xd @ W_in.T) @ W_out.T
++        if self.residual:
++            W_in_r, W_out_r = self._branch("_R", quantized)
++            y = y + (xd @ W_in_r.T) @ W_out_r.T
++        y = y.astype(x.dtype)
++        if "bias" in self:
++            y = y + self["bias"].astype(x.dtype)
++        return y
++
++    # -- conversion ---------------------------------------------------------
++    def packed_factors(self) -> Dict[str, Dict[str, mx.array]]:
++        """Return ``{"": {...}, "_R": {...}}`` with ``{-1,+1}`` factors."""
++        out = {}
++        for branch in range(self.branches):
++            sfx = "_R" if branch else ""
++            out[sfx] = dict(
++                U=binarize(self[f"U{sfx}"].astype(mx.float32)),
++                V=binarize(self[f"V{sfx}"].astype(mx.float32)),
++                u1=self[f"u1{sfx}"].astype(mx.float32),
++                u2=self[f"u2{sfx}"].astype(mx.float32),
++                v1=self[f"v1{sfx}"].astype(mx.float32),
++                v2=self[f"v2{sfx}"].astype(mx.float32),
++            )
++        return out
++
++    def dequantized_weight(self) -> mx.array:
++        """Dense ``(out, in)`` weight implied by the current factors."""
++        quantized = bool(self.quantize_on_forward)
++        W_in, W_out = self._branch("", quantized)
++        W = W_out.astype(mx.float32) @ W_in.astype(mx.float32)
++        if self.residual:
++            W_in_r, W_out_r = self._branch("_R", quantized)
++            W = W + W_out_r.astype(mx.float32) @ W_in_r.astype(mx.float32)
++        return W
++
++    def to_packed(self, dtype: Optional[mx.Dtype] = None) -> LittleBitPackedLinear:
++        """Export to a static, bit-packed :class:`LittleBitPackedLinear`."""
++        dtype = dtype or self.dtype
++        packed = LittleBitPackedLinear(
++            input_dims=self.input_dims,
++            output_dims=self.output_dims,
++            split_dim=self.split_dim,
++            residual=self.residual,
++            dtype=dtype,
++            bias="bias" in self,
++        )
++        factors = self.packed_factors()
++        Us, Vs, v2s, v1u2s, u1s = [], [], [], [], []
++        for branch in range(self.branches):
++            sfx = "_R" if branch else ""
++            f = factors[sfx]
++            Us.append(as_uint32(pack_binary(f["U"])))
++            Vs.append(as_uint32(pack_binary(f["V"])))
++            v2s.append(f["v2"].astype(dtype))
++            v1u2s.append(f["v1"] * f["u2"])
++            u1s.append(f["u1"])
++        packed.V_packed = mx.stack(Vs)
++        packed.U_packed = mx.stack(Us)
++        packed.v2 = mx.stack(v2s)
++        packed.v1u2 = mx.stack(v1u2s)
++        packed.u1 = mx.stack(u1s)
++        if "bias" in self:
++            packed.bias = self["bias"].astype(dtype)
++        return packed
++
++    def to_folded(self) -> LittleBitLinear:
++        """Export to a dense folded :class:`LittleBitLinear` (no bits kept)."""
++        quantized = bool(self.quantize_on_forward)
++        W_in, W_out = self._branch("", quantized)
++        if self.residual:
++            W_in_r, W_out_r = self._branch("_R", quantized)
++            W_in = mx.concatenate([W_in, W_in_r], axis=0)
++            W_out = mx.concatenate([W_out, W_out_r], axis=1)
++        dtype = self.dtype
++        layer = LittleBitLinear(
++            input_dims=self.input_dims,
++            output_dims=self.output_dims,
++            hidden_dims=W_in.shape[0],
++            bias="bias" in self,
++        )
++        layer.W_in = W_in.astype(dtype)
++        layer.W_out = W_out.astype(dtype)
++        if "bias" in self:
++            layer.bias = self["bias"].astype(dtype)
++        return layer
++
++    def to_lora(
++        self, r: int = 8, scale: float = 20.0, dropout: float = 0.0
++    ) -> "LoRALittleBitLinear":
++        return LoRALittleBitLinear(self, r=r, scale=scale, dropout=dropout)
++
++    # -- constructors -------------------------------------------------------
++    @classmethod
++    def from_linear(
++        cls,
++        linear: nn.Module,
++        split_dim: Optional[int] = None,
++        eff_bit: float = 0.55,
++        residual: bool = False,
++        dtype: mx.Dtype = mx.bfloat16,
++        min_split_dim: int = 32,
++        scale_iters: int = 4,
++        seed: int = 0,
++        quantize_on_forward: bool = True,
++    ) -> "LittleBitTrainableLinear":
++        """Build a trainable LittleBit layer from an ``nn.Linear``."""
++        weight = _linear_weight(linear)
++        out_dims, in_dims = weight.shape
++        if split_dim is None:
++            split_dim = split_dim_for_bitrate(
++                out_dims, in_dims, eff_bit, min_split_dim=min_split_dim
++            )
++        size = time.time()
++        factors = init_factors(
++            weight,
++            split_dim,
++            residual=residual,
++            dtype=dtype,
++            scale_iters=scale_iters,
++            seed=seed,
++        )
++        del weight
++
++        layer = cls(
++            input_dims=in_dims,
++            output_dims=out_dims,
++            split_dim=split_dim,
++            residual=residual,
++            dtype=dtype,
++            bias="bias" in linear,
++            quantize_on_forward=quantize_on_forward,
++        )
++        for name, value in factors.items():
++            setattr(layer, name, value)
++        if "bias" in linear:
++            layer.bias = linear["bias"].astype(dtype)
++        layer._init_seconds = time.time() - size
++        return layer
++
++    def _extra_repr(self) -> str:
++        return (
++            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
++            f"split_dim={self.split_dim}, residual={self.residual}, "
++            f"qat={self.quantize_on_forward}"
++        )
++
++
++# ---------------------------------------------------------------------------
++# LoRA adapter
++# ---------------------------------------------------------------------------
++class LoRALittleBitLinear(nn.Module):
++    """LoRA adapter around any LittleBit linear layer.
++
++    Mirrors ``mlx_lm.tuner.lora.LoRALinear``'s parameter names/shapes
++    (``lora_a``: ``(in, r)``, ``lora_b``: ``(r, out)``) so stock mlx-lm
++    adapter save/load works.  Stock ``linear_to_lora_layers`` discovers it via
++    the base layer's ``to_lora`` method.
++    """
++
++    def __init__(
++        self,
++        linear: nn.Module,
++        r: int = 8,
++        scale: float = 20.0,
++        dropout: float = 0.0,
++    ) -> None:
++        super().__init__()
++        self.linear = linear
++        self.input_dims = linear.input_dims
++        self.output_dims = linear.output_dims
++        self.scale = scale
++        self.dropout = nn.Dropout(p=dropout)
++        bound = 1.0 / math.sqrt(max(self.input_dims, 1))
++        self.lora_a = mx.random.uniform(
++            low=-bound, high=bound, shape=(self.input_dims, r)
++        )
++        self.lora_b = mx.zeros((r, self.output_dims))
++
++    def __call__(self, x: mx.array) -> mx.array:
++        y = self.linear(x)
++        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
++        return y + (self.scale * z).astype(x.dtype)
++
++    def fuse(self, dequantize: bool = True) -> nn.Linear:
++        """Merge the adapter into a dense ``nn.Linear``."""
++        weight = self.linear.dequantized_weight().astype(mx.float32)
++        weight = weight + self.scale * (self.lora_a @ self.lora_b).T
++        has_bias = "bias" in self.linear
++        fused = nn.Linear(self.input_dims, self.output_dims, bias=has_bias)
++        fused.weight = weight.astype(self.linear.dtype)
++        if has_bias:
++            fused.bias = self.linear["bias"].astype(self.linear.dtype)
++        return fused
++
++    def _extra_repr(self) -> str:
++        return (
++            f"input_dims={self.input_dims}, output_dims={self.output_dims}, "
++            f"r={self.lora_a.shape[1]}, scale={self.scale}"
++        )
++
++
++def apply_lora(
++    model: nn.Module,
++    r: int = 8,
++    scale: float = 20.0,
++    dropout: float = 0.0,
++    num_layers: Optional[int] = None,
++    keys: Optional[Iterable[str]] = None,
++) -> List[str]:
++    """Wrap LittleBit layers of ``model`` with LoRA adapters (in place).
++
++    Args:
++        model: Model containing LittleBit layers.
++        r, scale, dropout: Adapter hyper-parameters.
++        num_layers: Restrict to the last ``num_layers`` blocks
++            (``model.layers``), like mlx-lm's ``linear_to_lora_layers``.
++        keys: Explicit module paths to adapt.  By default every module that
++            exposes ``to_lora`` is adapted (fused containers are skipped so
++            their sub-projections are adapted individually).
++
++    Returns:
++        The adapted module paths.
++    """
++    blocks = getattr(model, "layers", None)
++    if keys is None:
++        block_paths = None
++        if num_layers is not None and blocks is not None:
++            selected = list(blocks[-max(num_layers, 0):])
++            block_paths = [
++                path
++                for path, module in model.named_modules()
++                if any(module is block for block in selected)
++            ]
++        keys = [
++            path
++            for path, module in model.named_modules()
++            if hasattr(module, "to_lora")
++            and (
++                block_paths is None
++                or any(
++                    path == bp or path.startswith(bp + ".")
++                    for bp in block_paths
++                )
++            )
++        ]
++    updates = []
++    for path, module in model.named_modules():
++        if path not in keys:
++            continue
++        updates.append(
++            (path, module.to_lora(r=r, scale=scale, dropout=dropout))
++        )
++    if updates:
++        model.update_modules(tree_unflatten(updates))
++    return [path for path, _ in updates]
++
++
++def remove_lora_layers(model: nn.Module) -> nn.Module:
++    """Undo :func:`apply_lora` / ``to_lora`` wrappers (in place)."""
++    updates = [
++        (path, module.linear)
++        for path, module in model.named_modules()
++        if isinstance(module, LoRALittleBitLinear)
++    ]
++    if updates:
++        model.update_modules(tree_unflatten(updates))
++    return model
++
++
++# ---------------------------------------------------------------------------
++# Model-level conversion
++# ---------------------------------------------------------------------------
++def _linear_weight(linear: nn.Module) -> mx.array:
++    """Dense ``(out, in)`` weight of a Linear / QuantizedLinear module."""
++    if isinstance(linear, nn.QuantizedLinear):
++        return mx.dequantize(
++            linear["weight"],
++            linear["scales"],
++            linear["biases"],
++            group_size=linear.group_size,
++            bits=linear.bits,
++            mode=linear.mode,
++        )
++    return linear["weight"]
++
++
++def quantize_model(
++    model: nn.Module,
++    split_dim: Optional[int] = None,
++    eff_bit: float = 0.55,
++    residual: bool = False,
++    min_split_dim: int = 32,
++    dtype: mx.Dtype = mx.bfloat16,
++    scale_iters: int = 4,
++    seed: int = 0,
++    quantize_on_forward: bool = True,
++    skip_lm_head: bool = True,
++    include: Optional[Callable[[str, nn.Module], bool]] = None,
++    exclude: Optional[Callable[[str, nn.Module], bool]] = None,
++) -> List[Dict]:
++    """Replace ``nn.Linear`` leaves of ``model`` with trainable LittleBit layers.
++
++    Every converted layer is initialized from its own dense weight, so the
++    model keeps working (in QAT mode) immediately after the call.  Embeddings,
++    norms and (by default) ``lm_head`` stay dense, matching the reference
++    LittleBit checkpoints.
++
++    Args:
++        model: Any ``mlx.nn`` model, typically loaded with ``mlx_lm.load``.
++        split_dim: Explicit latent width; otherwise derived from ``eff_bit``.
++        eff_bit: Target bits per weight for the binary factors (0.55 = the
++            LittleBit-2 default).
++        residual: Add a second factor pair for the approximation error.
++        min_split_dim: Lower bound when deriving ``split_dim``.
++        dtype: Latent-factor dtype (``bfloat16`` by default; use ``float32``
++            for small models or when QAT gradients look noisy).
++        scale_iters: ALS iterations for the per-channel scales.
++        seed: RNG seed for the randomized SVD.
++        quantize_on_forward: Start in QAT (STE) mode or low-rank warm-up mode.
++        skip_lm_head: Leave the output head dense.
++        include: Optional predicate ``(path, module) -> bool`` to select layers.
++        exclude: Optional predicate to drop layers (applied after ``include``).
++
++    Returns:
++        A list of ``{"path", "in_features", "out_features", "split_dim",
++        "residual", "seconds"}`` dicts describing the converted layers.
++    """
++    updates = []
++    infos = []
++    for path, module in model.named_modules():
++        if not isinstance(module, nn.Linear):
++            continue
++        if skip_lm_head and path.endswith("lm_head"):
++            continue
++        if include is not None and not include(path, module):
++            continue
++        if exclude is not None and exclude(path, module):
++            continue
++        layer = LittleBitTrainableLinear.from_linear(
++            module,
++            split_dim=split_dim,
++            eff_bit=eff_bit,
++            residual=residual,
++            dtype=dtype,
++            min_split_dim=min_split_dim,
++            scale_iters=scale_iters,
++            seed=seed,
++            quantize_on_forward=quantize_on_forward,
++        )
++        updates.append((path, layer))
++        infos.append(
++            {
++                "path": path,
++                "in_features": layer.input_dims,
++                "out_features": layer.output_dims,
++                "split_dim": layer.split_dim,
++                "residual": layer.residual,
++                "seconds": getattr(layer, "_init_seconds", 0.0),
++            }
++        )
++    if updates:
++        model.update_modules(tree_unflatten(updates))
++    return infos
++
++
++def unpack_model(model: nn.Module) -> List[str]:
++    """Turn packed LittleBit layers back into trainable ones (in place).
++
++    Use this to continue QAT from an existing LittleBit checkpoint::
++
++        model, _ = load_littlebit_model(path)
++        unpack_model(model)
++        prepare_qat(model)
++    """
++    modules = list(model.named_modules())
++    fused_paths = [
++        path
++        for path, module in modules
++        if isinstance(module, FusedLittleBitPackedLinear)
++    ]
++    skip = tuple(path + "." for path in fused_paths)
++
++    updates = []
++    for path, module in modules:
++        if any(path.startswith(prefix) for prefix in skip):
++            continue
++        if isinstance(module, LittleBitPackedLinear):
++            updates.append((path, module.to_trainable()))
++        elif isinstance(module, FusedLittleBitPackedLinear):
++            subs = [
++                sub.to_trainable()
++                if isinstance(sub, LittleBitPackedLinear)
++                else sub
++                for sub in module.layers
++            ]
++            updates.append((path, FusedLittleBitPackedLinear(subs)))
++    if updates:
++        model.update_modules(tree_unflatten(updates))
++    return [path for path, _ in updates]
++
++
++# ---------------------------------------------------------------------------
++# QAT helpers
++# ---------------------------------------------------------------------------
++def _trainable_keys(module: LittleBitTrainableLinear) -> List[str]:
++    keys = list(_FACTOR_KEYS) + list(_SCALE_KEYS)
++    if module.residual:
++        keys += [f"{k}_R" for k in _FACTOR_KEYS + _SCALE_KEYS]
++    if "bias" in module:
++        keys.append("bias")
++    return keys
++
++
++def prepare_qat(
++    model: nn.Module,
++    train_factors: bool = True,
++    train_scales: bool = True,
++    train_bias: bool = False,
++) -> List[str]:
++    """Freeze everything except LittleBit factors/scales and enable QAT.
++
++    This is the MLX-idiomatic replacement for a dedicated QAT trainer: after
++    it returns, ``model.trainable_parameters()`` contains exactly the
++    quantization-aware parameters, so ``nn.value_and_grad`` and any optimizer
++    work as usual.
++
++    Args:
++        model: Model already converted by :func:`quantize_model` or
++            :func:`unpack_model`.
++        train_factors: Train the latent ``U``/``V`` matrices.
++        train_scales: Train ``u1``/``u2``/``v1``/``v2``.
++        train_bias: Also train each converted layer's bias.
++
++    Returns:
++        Paths of the LittleBit layers that were prepared.
++    """
++    model.freeze()
++    prepared = []
++
++    def _prepare(path, module):
++        if not isinstance(module, LittleBitTrainableLinear):
++            return
++        keys = []
++        if train_factors:
++            keys += list(_FACTOR_KEYS)
++            if module.residual:
++                keys += [f"{k}_R" for k in _FACTOR_KEYS]
++        if train_scales:
++            keys += list(_SCALE_KEYS)
++            if module.residual:
++                keys += [f"{k}_R" for k in _SCALE_KEYS]
++        if train_bias and "bias" in module:
++            keys.append("bias")
++        if keys:
++            module.unfreeze(recurse=False, keys=keys)
++        module.quantize_on_forward = True
++        prepared.append(path)
++
++    model.apply_to_modules(_prepare)
++    return prepared
++
++
++def set_qat(model: nn.Module, enabled: bool = True) -> None:
++    """Toggle straight-through binarization on all converted layers."""
++
++    def _set(_, module):
++        if isinstance(module, LittleBitTrainableLinear):
++            module.quantize_on_forward = bool(enabled)
++
++    model.apply_to_modules(_set)
++
++
++def trainable_parameter_count(model: nn.Module) -> int:
++    return sum(v.size for _, v in tree_flatten(model.trainable_parameters()))
++
++
++# ---------------------------------------------------------------------------
++# Checkpoint export / import of the HF LittleBit layout
++# ---------------------------------------------------------------------------
++def _packed_entries_from_trainable(
++    prefix: str,
++    layer: LittleBitTrainableLinear,
++    dtype: mx.Dtype,
++) -> Dict[str, mx.array]:
++    entries: Dict[str, mx.array] = {}
++    out_dims, in_dims = layer.output_dims, layer.input_dims
++    factors = layer.packed_factors()
++    for branch in range(layer.branches):
++        sfx = "_R" if branch else ""
++        f = factors[sfx]
++        entries[f"{prefix}.U{sfx}_packed"] = pack_binary(f["U"])
++        entries[f"{prefix}.V{sfx}_packed"] = pack_binary(f["V"])
++        entries[f"{prefix}.U{sfx}_shape"] = mx.array(
++            [out_dims, layer.split_dim], dtype=mx.int64
++        )
++        entries[f"{prefix}.V{sfx}_shape"] = mx.array(
++            [layer.split_dim, in_dims], dtype=mx.int64
++        )
++        entries[f"{prefix}.u1{sfx}"] = f["u1"].astype(dtype)
++        entries[f"{prefix}.u2{sfx}"] = f["u2"].astype(dtype)
++        entries[f"{prefix}.v1{sfx}"] = f["v1"].astype(dtype)
++        entries[f"{prefix}.v2{sfx}"] = f["v2"].astype(dtype)
++    return entries
++
++
++def _packed_entries_from_packed(
++    prefix: str,
++    layer: LittleBitPackedLinear,
++    dtype: mx.Dtype,
++) -> Dict[str, mx.array]:
++    """Serialize a packed layer, splitting the fused ``v1*u2`` scale.
++
++    The product is what the kernels use; writing ``v1 = v1u2`` and ``u2 = 1``
++    keeps the checkpoint mathematically identical to the loaded one.
++    """
++    entries: Dict[str, mx.array] = {}
++    out_dims, in_dims = layer.output_dims, layer.input_dims
++    for branch in range(layer.branches):
++        sfx = "_R" if branch else ""
++        U = unpack_binary(layer.U_packed[branch].view(mx.int32),
++                          (out_dims, layer.split_dim))
++        V = unpack_binary(layer.V_packed[branch].view(mx.int32),
++                          (layer.split_dim, in_dims))
++        entries[f"{prefix}.U{sfx}_packed"] = pack_binary(U)
++        entries[f"{prefix}.V{sfx}_packed"] = pack_binary(V)
++        entries[f"{prefix}.U{sfx}_shape"] = mx.array(
++            [out_dims, layer.split_dim], dtype=mx.int64
++        )
++        entries[f"{prefix}.V{sfx}_shape"] = mx.array(
++            [layer.split_dim, in_dims], dtype=mx.int64
++        )
++        entries[f"{prefix}.u1{sfx}"] = layer.u1[branch].astype(dtype)
++        entries[f"{prefix}.u2{sfx}"] = mx.ones(
++            (layer.split_dim,), dtype=dtype
++        )
++        entries[f"{prefix}.v1{sfx}"] = layer.v1u2[branch].astype(dtype)
++        entries[f"{prefix}.v2{sfx}"] = layer.v2[branch].astype(dtype)
++    return entries
++
++
++def has_littlebit_layers(model: nn.Module) -> bool:
++    """``True`` when ``model`` contains an instantiated LittleBit linear."""
++    return any(
++        isinstance(
++            module,
++            (LittleBitTrainableLinear, LittleBitPackedLinear,
++             FusedLittleBitPackedLinear),
++        )
++        for _, module in model.named_modules()
++    )
++
++
++def littlebit_state(
++    model: nn.Module,
++    dtype: mx.Dtype = mx.bfloat16,
++) -> Tuple[Dict[str, mx.array], List[Dict]]:
++    """Return ``(weights, converted)`` in the HF LittleBit tensor layout.
++
++    Every parameter of the model is kept as-is (embeddings, norms, dense
++    head), except the parameters belonging to converted LittleBit layers,
++    which are replaced by ``U_packed`` / ``V_packed`` / scale entries.
++    """
++    weights = dict(tree_flatten(model.parameters()))
++    converted: List[Dict] = []
++    factor_params = set(
++        f"{prefix}{sfx}"
++        for prefix in _LEAF_NAMES
++        for sfx in ("", "_R")
++    )
++
++    modules = list(model.named_modules())
++    fused_paths = [
++        path
++        for path, module in modules
++        if isinstance(module, FusedLittleBitPackedLinear)
++    ]
++    skip = tuple(path + "." for path in fused_paths)
++
++    def _add(prefix: str, module) -> None:
++        if isinstance(module, LittleBitTrainableLinear):
++            entries.update(_packed_entries_from_trainable(prefix, module, dtype))
++        else:
++            entries.update(_packed_entries_from_packed(prefix, module, dtype))
++        if "bias" in module:
++            entries[f"{prefix}.bias"] = module["bias"].astype(dtype)
++        converted.append(
++            {
++                "path": prefix,
++                "split_dim": module.split_dim,
++                "residual": module.residual,
++                "in_features": module.input_dims,
++                "out_features": module.output_dims,
++            }
++        )
++
++    entries: Dict[str, mx.array] = {}
++    for path, module in modules:
++        if any(path.startswith(prefix) for prefix in skip):
++            continue
++        if isinstance(module, (LittleBitTrainableLinear, LittleBitPackedLinear)):
++            _add(path, module)
++            for key in [k for k in weights if k.startswith(path + ".")]:
++                leaf = key.rsplit(".", 1)[-1]
++                if leaf in factor_params or leaf in (
++                    "V_packed", "U_packed", "v2", "v1u2", "u1"
++                ):
++                    del weights[key]
++            continue
++        if not isinstance(module, FusedLittleBitPackedLinear):
++            continue
++
++        # A fused container (e.g. Phi-3 qkv_proj) is re-serialized under the
++        # split names the reference trainer uses, so both this loader and the
++        # original LittleBit checkpoints can read it, when possible.
++        leaf = path.rsplit(".", 1)[-1]
++        parent = path[: -len(leaf) - 1] if "." in path else ""
++        split_names = _FUSED_TO_SPLIT.get(leaf)
++        if split_names and len(split_names) == len(module.layers):
++            prefixes = [
++                f"{parent}.{name}" if parent else name for name in split_names
++            ]
++        else:
++            prefixes = [
++                f"{path}.layers.{i}" for i in range(len(module.layers))
++            ]
++        for prefix, sub in zip(prefixes, module.layers):
++            _add(prefix, sub)
++        for key in [k for k in weights if k.startswith(path + ".")]:
++            del weights[key]
++
++    weights.update(entries)
++    return weights, converted
++
++
++def save_littlebit_checkpoint(
++    save_path,
++    model: nn.Module,
++    *,
++    config=None,
++    tokenizer_source=None,
++    dtype: mx.Dtype = mx.bfloat16,
++    extra_littlebit_config: Optional[Dict] = None,
++    max_shard_bytes: int = 4 * 1024**3,
++    donate_model: bool = False,
++) -> Path:
++    """Write ``model`` in the HF LittleBit layout (called by ``save_model``).
++
++    The signature mirrors ``mlx_lm.utils.save_model`` (path first).  The public
++    entry point is :func:`mlx_littlebit.save_model`, which picks this path only
++    when the model actually contains LittleBit layers.
++
++    Args:
++        save_path: Output directory (created if missing).
++        model: Model with :class:`LittleBitTrainableLinear` or
++            :class:`LittleBitPackedLinear` layers.
++        config: Model config dict.  Defaults to ``dataclasses.asdict`` of
++            ``model.args`` when available; otherwise no ``config.json`` is
++            written (like mlx-lm's ``save_model``, which only writes weights).
++        tokenizer_source: Directory to copy tokenizer files from.
++        dtype: Dtype for the serialized scale vectors.
++        extra_littlebit_config: Extra keys merged into
++            ``littlebit_config.json``.
++        max_shard_bytes: Split the safetensors file when the estimated size
++            exceeds this threshold.  Disabled when ``0``/negative.
++        donate_model: Free the model's arrays after writing (upstream
++            ``save_model(donate_model=True)`` behavior).
++
++    Returns:
++        The output directory.
++    """
++    save_path = Path(save_path)
++    save_path.mkdir(parents=True, exist_ok=True)
++
++    weights, converted = littlebit_state(model, dtype=dtype)
++    if not converted:
++        raise ValueError("Model has no LittleBit layers to save")
++
++    total_size = sum(v.nbytes for v in weights.values())
++    total_parameters = sum(v.size for v in weights.values())
++
++    # Materialize everything before writing so peak memory is predictable.
++    mx.eval(list(weights.values()))
++
++    if donate_model:
++        model.update(tree_map(lambda _: mx.array([]), model.parameters()))
++
++    weight_map = _save_sharded(save_path, weights, max_shard_bytes)
++    del weights
++
++    (save_path / "model.safetensors.index.json").write_text(
++        json.dumps(
++            {
++                "metadata": {
++                    "total_size": total_size,
++                    "total_parameters": total_parameters,
++                },
++                "weight_map": dict(sorted(weight_map.items())),
++            },
++            indent=4,
++        ),
++        encoding="utf-8",
++    )
++
++    if config is None:
++        args = getattr(model, "args", None)
++        if args is not None and dataclasses.is_dataclass(args):
++            config = dataclasses.asdict(args)
++    if config is not None:
++        config = dict(config)
++        config.pop("quantization_config", None)
++        (save_path / "config.json").write_text(
++            json.dumps(config, indent=2), encoding="utf-8"
++        )
++
++    splits = sorted({c["split_dim"] for c in converted})
++    residual = any(c["residual"] for c in converted)
++    eff_bits = [
++        c["split_dim"] * (c["in_features"] + c["out_features"])
++        / (c["in_features"] * c["out_features"])
++        for c in converted
++    ]
++    littlebit_config = {
++        "quant_func": "LittleBitLinear",
++        "quant_mod": "LittleBitLinear",
++        "eff_bit": round(sum(eff_bits) / len(eff_bits), 4),
++        "split_dim": splits[0] if len(splits) == 1 else splits,
++        "residual": residual,
++        "converted_layers": len(converted),
++        "quantized_by": "mlx-littlebit",
++    }
++    if extra_littlebit_config:
++        littlebit_config.update(extra_littlebit_config)
++    (save_path / "littlebit_config.json").write_text(
++        json.dumps(littlebit_config, indent=2), encoding="utf-8"
++    )
++
++    if tokenizer_source is not None:
++        tokenizer_source = Path(tokenizer_source)
++        for name in _COPY_FILES:
++            candidate = tokenizer_source / name
++            if candidate.exists():
++                shutil.copy2(candidate, save_path / name)
++
++    return save_path
++
++
++def _save_sharded(
++    save_path: Path,
++    weights: Dict[str, mx.array],
++    limit: int,
++) -> Dict[str, str]:
++    """Save tensors to ``model[-XXXXX-of-YYYYY].safetensors`` shards.
++
++    Returns the ``{tensor_name: shard_file_name}`` map for the weight index.
++    """
++    shards: List[Dict[str, mx.array]] = []
++    current: Dict[str, mx.array] = {}
++    size = 0
++    for key, value in weights.items():
++        nbytes = value.nbytes
++        if limit and limit > 0 and current and size + nbytes > limit:
++            shards.append(current)
++            current = {}
++            size = 0
++        current[key] = value
++        size += nbytes
++    if current:
++        shards.append(current)
++
++    total = len(shards)
++    weight_map: Dict[str, str] = {}
++    for idx, shard in enumerate(shards):
++        name = (
++            "model.safetensors"
++            if total == 1
++            else f"model-{idx + 1:05d}-of-{total:05d}.safetensors"
++        )
++        mx.save_safetensors(
++            str(save_path / name), shard, metadata={"format": "mlx"}
++        )
++        for key in shard:
++            weight_map[key] = name
++    return weight_map
++
++
++__all__ = [
++    "LoRALittleBitLinear",
++    "LittleBitTrainableLinear",
++    "apply_lora",
++    "binarize",
++    "binarize_ste",
++    "fit_scales",
++    "init_factors",
++    "littlebit_state",
++    "prepare_qat",
++    "quantize_model",
++    "randomized_svd",
++    "remove_lora_layers",
++    "save_littlebit_checkpoint",
++    "set_qat",
++    "split_dim_for_bitrate",
++    "trainable_parameter_count",
++    "unpack_model",
++]
 diff --git a/mlx_lm/utils.py b/mlx_lm/utils.py
-index 04fec0a..dbad4ae 100644
+index 04fec0a..43f7fed 100644
 --- a/mlx_lm/utils.py
 +++ b/mlx_lm/utils.py
 @@ -441,6 +441,22 @@ def load_model(
@@ -2101,6 +3678,54 @@ index 04fec0a..dbad4ae 100644
      config = load_config(model_path)
      if model_config is not None:
          config.update(model_config)
+@@ -889,6 +905,14 @@ def save_model(
+     donate_model: bool = False,
+ ) -> None:
+     """Save model weights and metadata index into specified directory."""
++    from .littlebit import has_littlebit_layers, save_littlebit_checkpoint
++
++    if has_littlebit_layers(model):
++        save_littlebit_checkpoint(
++            save_path, model, donate_model=donate_model
++        )
++        return
++
+     if isinstance(save_path, str):
+         save_path = Path(save_path)
+     save_path.mkdir(parents=True, exist_ok=True)
+@@ -967,6 +991,17 @@ def quantize_model(
+     Returns:
+         Tuple: Tuple containing quantized model and config.
+     """
++    from .littlebit import is_littlebit_mode, quantize_model as littlebit_quantize
++
++    if is_littlebit_mode(mode):
++        return littlebit_quantize(
++            model,
++            config,
++            None,
++            None,
++            mode=mode,
++            quant_predicate=quant_predicate,
++        )
+ 
+     def defaults_for_mode(mode, group_size, bits):
+         mode_defaults = {
+@@ -1031,6 +1066,14 @@ def dequantize_model(model: nn.Module) -> nn.Module:
+     Returns:
+         nn.Module: The model with dequantized layers.
+     """
++    from .littlebit import LittleBitPackedLinear, unpack_model
++
++    if any(
++        isinstance(module, LittleBitPackedLinear)
++        for _, module in model.named_modules()
++    ):
++        unpack_model(model)
++
+     from .models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+ 
+     dequantize_layers = []
 diff --git a/tests/test_littlebit.py b/tests/test_littlebit.py
 new file mode 100644
 index 0000000..a95333a
@@ -2459,3 +4084,338 @@ index 0000000..a95333a
 +def test_real_model_smoke():
 +    model, config = lb.load_littlebit_model(REAL_MODEL_DIR, fold=False)
 +    assert config["littlebit"]["converted_layers"] > 0
+diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
+new file mode 100644
+index 0000000..afe5182
+--- /dev/null
++++ b/tests/test_littlebit_training.py
+@@ -0,0 +1,329 @@
++"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
++
++import math
++from pathlib import Path
++
++import pytest
++
++import mlx.core as mx
++import mlx.nn as nn
++from mlx.utils import tree_flatten
++
++from mlx_lm import littlebit as lb
++
++
++def _metal_available() -> bool:
++    metal = getattr(mx, "metal", None)
++    try:
++        return bool(metal is not None and metal.is_available())
++    except Exception:
++        return False
++
++
++HAS_METAL = _metal_available()
++NEEDS_METAL = pytest.mark.skipif(not HAS_METAL, reason="Metal GPU not available")
++
++
++TINY_LLAMA = dict(
++    model_type="llama",
++    hidden_size=64,
++    num_hidden_layers=2,
++    intermediate_size=96,
++    num_attention_heads=4,
++    num_key_value_heads=4,
++    head_dim=16,
++    rms_norm_eps=1e-5,
++    vocab_size=128,
++    tie_word_embeddings=False,
++    max_position_embeddings=64,
++)
++
++
++def _tiny_llama():
++    from mlx_lm.models.llama import Model, ModelArgs
++
++    return Model(ModelArgs.from_dict(TINY_LLAMA))
++
++
++def _rel_error(a, b):
++    a = a.astype(mx.float32)
++    b = b.astype(mx.float32)
++    return (mx.linalg.norm(a - b) / mx.linalg.norm(b)).item()
++
++
++def test_binarize_ste_value_and_gradient():
++    x = mx.array([-2.0, -0.0, 0.0, 0.5, 3.0])
++    q = lb.binarize_ste(x)
++    assert q.tolist() == [-1.0, 1.0, 1.0, 1.0, 1.0]
++    # Straight-through: d(sum(q))/dx == 1 everywhere, including at 0.
++    grad = mx.grad(lambda v: mx.sum(lb.binarize_ste(v)))(x)
++    assert grad.tolist() == [1.0] * 5
++
++
++def test_split_dim_for_bitrate():
++    # 4096x4096 at 0.55 bpw -> 1126, rounded down to a multiple of 32.
++    assert lb.split_dim_for_bitrate(4096, 4096, eff_bit=0.55) == 1120
++    assert (
++        lb.split_dim_for_bitrate(
++            16, 16, eff_bit=0.55, min_split_dim=4, multiple_of=1
++        )
++        == 4
++    )
++    assert lb.split_dim_for_bitrate(16, 16) <= 16
++
++
++def test_init_recovers_low_rank_weight():
++    rng = mx.random.key(7)
++    A = mx.random.normal((40, 6), key=rng)
++    B = mx.random.normal((6, 30), key=mx.random.key(8))
++    W = A @ B + 0.01 * mx.random.normal((40, 30), key=mx.random.key(9))
++
++    factors = lb.init_factors(W, split_dim=6, residual=False, dtype=mx.float32)
++    layer = lb.LittleBitTrainableLinear(30, 40, 6, dtype=mx.float32)
++    for k, v in factors.items():
++        layer[k] = v
++
++    # QAT disabled: the SVD pair should reproduce W closely.
++    layer.quantize_on_forward = False
++    assert _rel_error(layer.dequantized_weight(), W) < 0.01
++
++    # QAT enabled: 1-bit factors at 6/30 latent width are coarse but the
++    # fitted scales must at least beat a zero approximation.
++    layer.quantize_on_forward = True
++    assert _rel_error(layer.dequantized_weight(), W) < 0.9
++
++
++def test_quantize_model_replaces_linear_leaves():
++    model = _tiny_llama()
++    model, info = lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    assert info["converted_layers"] == 14  # 2 layers * 7 projections
++    assert isinstance(model.lm_head, nn.Linear)  # head stays dense
++    types = [type(m).__name__ for _, m in model.named_modules()]
++    assert types.count("LittleBitTrainableLinear") == 14
++    out = model(mx.array([[1, 2, 3]]))
++    assert out.shape == (1, 3, TINY_LLAMA["vocab_size"])
++    assert mx.all(mx.isfinite(out))
++
++
++def test_quantize_mode_argument_dispatches():
++    assert lb.is_littlebit_mode("littlebit")
++    assert lb.is_littlebit_mode("Little-Bit")
++    assert lb.is_littlebit_mode("lb")
++    assert not lb.is_littlebit_mode("affine")
++
++    model = _tiny_llama()
++    model, config = lb.quantize_model(model, mode="littlebit")
++    assert config["mode"] == "littlebit"
++    assert config["converted_layers"] == 14
++
++    # eff_bit/residual can come from the config dict, like mlx-lm's API.
++    model2 = _tiny_llama()
++    model2, config2 = lb.quantize_model(
++        model2, {"eff_bit": 0.5, "residual": True}, None, None,
++        mode="little-bit",
++    )
++    assert config2["residual"] is True
++    assert config2["converted_layers"] == 14
++
++    # Any other mode keeps mlx-lm's own quantizer in charge.
++    model3 = _tiny_llama()
++    quantized, qconfig = lb.quantize_model(
++        model3, {"hidden_size": 64}, 64, 4, mode="affine"
++    )
++    assert isinstance(
++        quantized.model.layers[0].self_attn.q_proj, nn.QuantizedLinear
++    )
++    assert qconfig["quantization"]["bits"] == 4
++
++
++def test_qat_freezes_everything_but_littlebit():
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    lb.prepare_qat(model)
++    trainable = dict(tree_flatten(model.trainable_parameters()))
++    assert trainable
++    assert all(
++        k.rsplit(".", 1)[-1]
++        in {"U", "V", "u1", "u2", "v1", "v2", "U_R", "V_R",
++            "u1_R", "u2_R", "v1_R", "v2_R"}
++        for k in trainable
++    )
++    assert "model.embed_tokens.weight" not in trainable
++    assert "lm_head.weight" not in trainable
++
++
++def test_qat_step_reduces_loss():
++    mx.random.seed(0)
++    target = nn.Linear(24, 32)
++    layer = lb.LittleBitTrainableLinear.from_linear(
++        target, split_dim=8, dtype=mx.float32
++    )
++    x = mx.random.normal((4, 24))
++    y = target(x)
++    mx.eval(y)
++
++    def loss(model, x, y):
++        return mx.mean((model(x) - y) ** 2)
++
++    before = loss(layer, x, y).item()
++    value_and_grad = nn.value_and_grad(layer, loss)
++    optimizer = __import__("mlx.optimizers", fromlist=["SGD"]).SGD(1e-1)
++    for _ in range(15):
++        _, grads = value_and_grad(layer, x, y)
++        optimizer.update(layer, grads)
++        mx.eval(layer.parameters(), optimizer.state)
++    after = loss(layer, x, y).item()
++    assert after < before * 0.9
++
++
++def test_packed_roundtrip_matches_trainable():
++    mx.random.seed(0)
++    layer = lb.LittleBitTrainableLinear.from_linear(
++        nn.Linear(40, 56), split_dim=12, residual=True, dtype=mx.float32
++    )
++    x = mx.random.normal((3, 40))
++    W = layer.dequantized_weight()
++
++    packed = layer.to_packed(dtype=mx.float32)
++    assert isinstance(packed, lb.LittleBitPackedLinear)
++    assert packed.residual
++    assert packed.V_packed.dtype == mx.uint32
++    assert _rel_error(packed.dequantized_weight(), W) < 1e-4
++
++    back = packed.to_trainable()
++    assert _rel_error(back.dequantized_weight(), W) < 1e-4
++    if HAS_METAL:
++        assert _rel_error(packed(x), layer(x)) < 1e-4
++
++
++def test_lora_adapter_and_stock_mlx_lm_hook():
++    mx.random.seed(0)
++    layer = lb.LittleBitTrainableLinear.from_linear(
++        nn.Linear(24, 32), split_dim=8, dtype=mx.float32
++    )
++    base = layer(mx.ones((1, 24)))
++    lora = layer.to_lora(r=4, scale=20.0)
++    assert isinstance(lora, lb.LoRALittleBitLinear)
++    assert lora.lora_a.shape == (24, 4)
++    assert lora.lora_b.shape == (4, 32)
++    # lora_b is zero, so the adapter starts as an exact no-op.
++    assert _rel_error(lora(mx.ones((1, 24))), base) < 1e-6
++
++    # The stock mlx-lm hook (hasattr(layer, "to_lora")) must find it.
++    from mlx_lm.tuner.utils import linear_to_lora_layers
++
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    model.freeze()
++    linear_to_lora_layers(
++        model, 1, {"rank": 4, "scale": 20.0, "dropout": 0.0}
++    )
++    trainable = dict(tree_flatten(model.trainable_parameters()))
++    assert trainable
++    assert all(k.endswith(("lora_a", "lora_b")) for k in trainable)
++
++
++def test_apply_lora_num_layers_uses_absolute_paths():
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    keys = lb.apply_lora(model, r=4, num_layers=1)
++    assert keys
++    assert all(k.startswith("model.layers.1.") for k in keys)
++    assert not any(k.startswith("model.layers.0.") for k in keys)
++
++
++def test_fused_layers_export_split_checkpoint_names():
++    from mlx_lm.littlebit.layer import FusedLittleBitPackedLinear
++
++    subs = [
++        lb.LittleBitTrainableLinear.from_linear(
++            nn.Linear(16, 8), split_dim=4, dtype=mx.float32
++        ).to_packed()
++        for _ in range(3)
++    ]
++
++    class M(nn.Module):
++        def __init__(self):
++            super().__init__()
++            self.qkv_proj = FusedLittleBitPackedLinear(subs)
++
++    weights, converted = lb.littlebit_state(M())
++    assert "q_proj.U_packed" in weights
++    assert "k_proj.U_packed" in weights
++    assert "v_proj.U_packed" in weights
++    assert not any(k.startswith("qkv_proj.layers.") for k in weights)
++    assert [c["path"] for c in converted] == ["q_proj", "k_proj", "v_proj"]
++
++
++def test_lora_fuse_merges_dense_weight():
++    layer = lb.LittleBitTrainableLinear.from_linear(
++        nn.Linear(16, 20, bias=True), split_dim=6, dtype=mx.float32
++    )
++    lora = layer.to_lora(r=4, scale=2.0)
++    lora.lora_b = mx.ones((4, 20))
++    fused = lora.fuse()
++    assert isinstance(fused, nn.Linear)
++    x = mx.random.normal((2, 16))
++    assert _rel_error(fused(x), lora(x)) < 1e-4
++
++
++def test_littlebit_state_checkpoint_layout(tmp_path: Path):
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    weights, converted = lb.littlebit_state(model)
++    assert len(converted) == 14
++    prefix = "model.layers.0.self_attn.q_proj"
++    assert f"{prefix}.U_packed" in weights
++    assert f"{prefix}.V_packed" in weights
++    assert f"{prefix}.U_shape" in weights
++    assert weights[f"{prefix}.U_shape"].tolist() == [64, 16]
++    assert f"{prefix}.weight" not in weights
++
++    dst = tmp_path / "out"
++    lb.save_model(dst, model)
++    assert (dst / "littlebit_config.json").exists()
++    assert lb.is_littlebit_checkpoint(dst)
++
++
++def test_save_load_roundtrip_preserves_logits(tmp_path: Path):
++    mx.random.seed(0)
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    model.eval()
++    tokens = mx.array([[1, 2, 3, 4, 5]])
++    ref = model(tokens)
++    mx.eval(ref)
++
++    dst = tmp_path / "lb"
++    lb.save_model(dst, model)
++    loaded, config = lb.load_model(dst)
++    assert config["littlebit"]["mode"] == "packed"
++    assert config["littlebit"]["converted_layers"] == 14
++    out = loaded(tokens)
++    assert mx.allclose(out, ref, atol=2e-2)
++
++
++def test_unpack_loaded_checkpoint_for_qat(tmp_path: Path):
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    dst = tmp_path / "lb"
++    lb.save_model(dst, model)
++
++    loaded, _ = lb.load_model(dst)
++    assert any(
++        isinstance(m, lb.LittleBitPackedLinear) for _, m in loaded.named_modules()
++    )
++    lb.dequantize_model(loaded)
++    assert not any(
++        isinstance(m, lb.LittleBitPackedLinear) for _, m in loaded.named_modules()
++    )
++    prepared = lb.prepare_qat(loaded)
++    assert len(prepared) == 14
++    assert lb.trainable_parameter_count(loaded) > 0
++
++    tokens = mx.array([[1, 2, 3]])
++    value, grads = nn.value_and_grad(
++        loaded, lambda m: mx.mean(m(tokens) ** 2)
++    )(loaded)
++    assert mx.isfinite(value)
++    assert grads

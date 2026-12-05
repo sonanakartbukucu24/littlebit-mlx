@@ -56,9 +56,9 @@ interpreter startup).
 ## Direct loading
 
 ```python
-from mlx_littlebit import load_littlebit_model
+from mlx_littlebit import load_model
 
-model, config = load_littlebit_model("path/to/littlebit-checkpoint")
+model, config = load_model("path/to/littlebit-checkpoint")
 print(config["littlebit"])      # eff_bit, split_dim, residual, converted_layers, ...
 ```
 
@@ -112,9 +112,9 @@ MLX_LITTLEBIT_PACKED=0 python scripts/run_real_model.py models/qwen3-8b-littlebi
 ```
 
 ```python
-from mlx_littlebit import load_littlebit_model
-model, config = load_littlebit_model("path/to/littlebit-checkpoint")          # packed
-model, config = load_littlebit_model("path/to/littlebit-checkpoint", fold=True)  # folded
+from mlx_littlebit import load_model
+model, config = load_model("path/to/littlebit-checkpoint")          # packed
+model, config = load_model("path/to/littlebit-checkpoint", fold=True)  # folded
 ```
 
 | 8B checkpoint, 16 GB Mac | Folded (dense bf16) | Packed (Metal, default) | Packed + 8-bit head | Packed + 4-bit head |
@@ -139,7 +139,7 @@ MLX_LITTLEBIT_HEAD_BITS=8 python -m mlx_littlebit.benchmark models/qwen3-8b-litt
 python -m mlx_littlebit.benchmark models/qwen3-8b-littlebit --mode packed --head-bits 4
 ```
 
-Same via the loader: `load_littlebit_model(path, head_bits=8)` (packed default).
+Same via the loader: `load_model(path, head_bits=8)` (packed default).
 Prefill stays within ~10% of the folded bf16 path while using a third of the
 memory.
 
@@ -254,6 +254,117 @@ After that `import mlx`, `import mlx_lm` and `mlx_lm.generate` behave as
 before, with `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear` and native
 LittleBit checkpoint loading. See [`packages/README.md`](packages/README.md)
 for caveats (distribution names vs import names, ABI-specific `core.so`).
+
+## Quantization, QAT and LoRA
+
+The binary factors are not only an inference format: the same parameterization
+can be trained. `mlx_littlebit.training` provides the building blocks and
+leaves the training loop to you (there is deliberately no monolithic
+`qat()` function).
+
+There are no `*_littlebit_*` variants of the standard mlx-lm entry points.
+`load`, `load_model`, `save`, `save_model`, `quantize_model` and
+`dequantize_model` inspect the checkpoint/models they are given and route to
+the LittleBit implementation only when it applies; otherwise the original
+mlx-lm code runs unchanged. After `mlx_littlebit.patch()` (or in the embedded
+mlx-lm build) the same holds for `mlx_lm.utils.*` and `mlx_lm.load/save`.
+
+Quantization is a choice, so it takes mlx-lm's existing `mode` argument
+rather than inferring: `mode="littlebit"` selects this format, while
+`mode="affine"` / `"mxfp4"` / ... keep the stock path. LittleBit options can
+come from the config dict, mirroring mlx-lm's signature:
+`quantize_model(model, {"eff_bit": 0.55, "residual": True}, None, None,
+mode="littlebit")`.
+
+### Quantize a dense model
+
+```bash
+python -m mlx_littlebit.quantize --model ./dense-model --dst ./littlebit-model \
+    --eff-bit 0.55 --residual
+```
+
+```python
+import mlx_littlebit as lb
+
+model, tokenizer = mlx_lm.load("dense-model")
+model, littlebit_config = lb.quantize_model(
+    model, mode="littlebit", eff_bit=0.55, residual=True
+)
+lb.save_model("littlebit-model", model)   # same name/signature as mlx_lm
+```
+
+Every `nn.Linear` becomes a `LittleBitTrainableLinear` initialized from a
+truncated (randomized) SVD of its weight; embeddings, norms and `lm_head` stay
+dense, exactly like the reference checkpoints. `split_dim` can be given
+explicitly instead of a bit budget.
+
+### QAT
+
+```python
+import mlx.optimizers as optim
+import mlx.nn as nn
+import mlx_littlebit as lb
+
+lb.prepare_qat(model)          # freeze all, unfreeze U/V + scales, enable STE
+
+def loss_fn(model, batch):
+    logits = model(batch[:, :-1])
+    return mx.mean(nn.losses.cross_entropy(logits, batch[:, 1:]))
+
+value_and_grad = nn.value_and_grad(model, loss_fn)
+optimizer = optim.AdamW(learning_rate=1e-4)
+
+for batch in loader:
+    loss, grads = value_and_grad(model, batch)
+    optimizer.update(model, grads)
+    mx.eval(model.parameters(), optimizer.state)
+```
+
+`prepare_qat` makes `model.trainable_parameters()` contain exactly the
+quantization-aware parameters, so any MLX optimizer and loss work unchanged.
+The forward pass binarizes the latent factors with a straight-through
+estimator (gradient = identity); `set_qat(model, False)` switches to the plain
+low-rank pair for a warm-up phase. `save`/`save_model` then write the standard
+`U_packed`/`V_packed` layout automatically, because the model contains
+LittleBit layers.
+
+### LoRA (and QAT + LoRA)
+
+The base layers expose `to_lora`, which is exactly the hook mlx-lm's tuner
+looks for, so stock LoRA works on LittleBit models:
+
+```python
+from mlx_lm.tuner.utils import linear_to_lora_layers
+
+linear_to_lora_layers(
+    model, num_layers=8, config={"rank": 8, "scale": 20.0, "dropout": 0.0}
+)
+# or: lb.apply_lora(model, r=8, scale=20.0, num_layers=8)
+```
+
+Adapters keep the standard `lora_a`/`lora_b` names/shapes, so mlx-lm's adapter
+save/load and `fuse()` work. For QAT+LoRA, call `prepare_qat` first and then
+`apply_lora`; the base factors and the adapters are both trainable.
+
+### Fine-tune an existing LittleBit checkpoint
+
+```python
+model, config = lb.load_model("littlebit-model")
+lb.dequantize_model(model)     # packed bits -> trainable latents
+lb.prepare_qat(model)
+```
+
+Notes: with `residual=True` the bit rate is roughly twice the `eff_bit` budget
+(two factor pairs), and a `split_dim` derived from `eff_bit` is rounded to a
+multiple of 32 for packing efficiency.
+
+QAT memory scales with the *bits*, not the packed bytes: every binary bit
+becomes one float parameter, so the trainable latents cost ~32× (fp32) or
+~16× (bf16) the packed factor size. The 8B 0.55 bpw checkpoint has ~0.65 GB of
+packed factors, i.e. ~10 GB of bf16 latents before activations and optimizer
+state — QAT is comfortable for ≤1–2B models on a 16 GB machine. For larger
+models, prefer LoRA on top of the packed checkpoint (the base stays packed and
+the adapters are tiny).
 
 ## Notes & limitations
 

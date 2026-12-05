@@ -15,10 +15,13 @@ Pinned upstream bases:
 ### MLX (`mlx-v0.32.4-littlebit.patch`)
 
 - `python/mlx/nn/layers/littlebit.py` — public module.
-- `python/mlx/nn/layers/littlebit_impl/` — LittleBit layers, binary packing
-  and the decode GEMV / tiled prefill Metal kernels.
+- `python/mlx/nn/layers/littlebit_impl/` — LittleBit layers, binary packing,
+  the decode GEMV / tiled prefill Metal kernels, and `training.py`
+  (STE-QAT layer, SVD initialization, LoRA adapter, checkpoint export).
 - `python/mlx/nn/layers/__init__.py` — exports, so `mlx.nn.LittleBitLinear`,
-  `mlx.nn.LittleBitPackedLinear` and `mlx.nn.FusedLittleBitPackedLinear` exist.
+  `mlx.nn.LittleBitPackedLinear`, `mlx.nn.FusedLittleBitPackedLinear` and the
+  training helpers (`mlx.nn.LittleBitTrainableLinear`, `quantize_model`,
+  `prepare_qat`, `apply_lora`, ...) exist.
 - `NOTICE-littlebit.md` — license/attribution.
 
 This is **Python-level**: it uses `mx.fast.metal_kernel`, so no C++ rebuild is
@@ -28,8 +31,12 @@ bindings and the Metal/CPU backends.
 
 ### mlx-lm (`mlx-lm-v0.32.0-littlebit.patch`)
 
-- `mlx_lm/littlebit/` — detection, loader, layers, packing, kernels and the
-  dense-conversion helper.
+- `mlx_lm/littlebit/` — detection, loader, layers, packing, kernels, the
+  dense-conversion helper, and `training.py` (quantization to LittleBit, QAT
+  freeze/unfreeze helpers, LoRA adapters, LittleBit checkpoint export).
+- `mlx_lm/utils.py` — `load_model` (already), and now `save_model` /
+  `dequantize_model` inspect the checkpoint/model and route to LittleBit when
+  applicable; every other model keeps the stock code path.
 - `mlx_lm/utils.py` — `load_model` delegates to the LittleBit loader when the
   checkpoint is detected (`littlebit_config.json`, `quant_mod`, or a
   `quant_method` of `littlebit`). Detection is config/file based on this hot

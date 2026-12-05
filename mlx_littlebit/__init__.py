@@ -29,25 +29,48 @@ from .layer import (
     fold_factors,
     fold_littlebit,
 )
+from .api import (
+    dequantize_model,
+    has_littlebit_layers,
+    is_littlebit_mode,
+    load,
+    load_model,
+    quantize_model,
+    save,
+    save_model,
+)
 from .loading import (
     is_littlebit_checkpoint,
-    load_littlebit_model,
     prepare_littlebit_model,
     read_littlebit_config,
 )
 from .patch import (
     install_auto_patch,
-    load,
     patch,
     patch_mlx,
     patch_mlx_lm,
     uninstall_auto_patch,
 )
+from .training import (
+    LittleBitTrainableLinear,
+    LoRALittleBitLinear,
+    apply_lora,
+    binarize,
+    binarize_ste,
+    init_factors,
+    littlebit_state,
+    prepare_qat,
+    randomized_svd,
+    remove_lora_layers,
+    set_qat,
+    split_dim_for_bitrate,
+    trainable_parameter_count,
+)
 
 try:
     __version__ = _pkg_version("mlx-littlebit")
 except PackageNotFoundError:
-    __version__ = "0.5.0"
+    __version__ = "0.6.0"
 
 if os.environ.get("MLX_LITTLEBIT_AUTO_PATCH", "").lower() in ("1", "true", "yes"):
     patch()
@@ -65,11 +88,32 @@ __all__ = [
     "is_littlebit_checkpoint",
     "read_littlebit_config",
     "prepare_littlebit_model",
-    "load_littlebit_model",
     "patch",
     "patch_mlx",
     "patch_mlx_lm",
     "install_auto_patch",
     "uninstall_auto_patch",
+    # Standard entry points (dispatch on the model/checkpoint contents)
     "load",
+    "load_model",
+    "save",
+    "save_model",
+    "quantize_model",
+    "dequantize_model",
+    "has_littlebit_layers",
+    "is_littlebit_mode",
+    # Training / QAT / LoRA
+    "LittleBitTrainableLinear",
+    "LoRALittleBitLinear",
+    "prepare_qat",
+    "set_qat",
+    "split_dim_for_bitrate",
+    "trainable_parameter_count",
+    "apply_lora",
+    "remove_lora_layers",
+    "littlebit_state",
+    "binarize",
+    "binarize_ste",
+    "init_factors",
+    "randomized_svd",
 ]

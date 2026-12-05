@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mlx-littlebit"
-version = "0.5.0"
+version = "0.6.0"
 description = "Run Samsung Labs LittleBit sub-1-bit quantized models with MLX / mlx-lm"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,6 +21,7 @@ test = ["numpy", "pytest"]
 mlx-littlebit-convert = "mlx_littlebit.convert:main"
 mlx-littlebit-bench = "mlx_littlebit.benchmark:main"
 mlx-littlebit-ppl = "mlx_littlebit.perplexity:main"
+mlx-littlebit-quantize = "mlx_littlebit.quantize:main"
 
 [tool.setuptools]
 packages = ["mlx_littlebit"]
