@@ -52,7 +52,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
-from .binary import as_uint32, pack_binary, unpack_binary
+from .binary import as_uint32, pack_binary
 from .layer import (
     FusedLittleBitPackedLinear,
     LittleBitLinear,
@@ -279,11 +279,11 @@ class LittleBitTrainableLinear(nn.Module):
             sfx = "_R" if branch else ""
             setattr(
                 self, f"U{sfx}",
-                mx.random.normal((output_dims, split_dim)) * scale,
+                (mx.random.normal((output_dims, split_dim)) * scale).astype(dtype),
             )
             setattr(
                 self, f"V{sfx}",
-                mx.random.normal((split_dim, input_dims)) * scale,
+                (mx.random.normal((split_dim, input_dims)) * scale).astype(dtype),
             )
             setattr(self, f"u1{sfx}", mx.ones((output_dims,)))
             setattr(self, f"u2{sfx}", mx.ones((split_dim,)))
@@ -323,14 +323,40 @@ class LittleBitTrainableLinear(nn.Module):
             W_out = U
         return W_in, W_out
 
+    def _apply_branch(self, x: mx.array, sfx: str, quantized: bool) -> mx.array:
+        """``x @ W_in.T @ W_out.T`` without materialising the dense weights.
+
+        In QAT mode this is the packed-layer factorization with STE factors::
+
+            y = u1 * ( ( (x * v2) @ V.T) * (v1*u2) @ U.T )
+
+        which avoids allocating ``W_in``/``W_out`` (and their gradient buffers)
+        on every forward, while keeping the same math as :meth:`_branch`.
+        """
+        U = self[f"U{sfx}"]
+        V = self[f"V{sfx}"]
+        if not quantized:
+            return (x.astype(U.dtype) @ V.T) @ U.T
+
+        U = binarize_ste(U)
+        V = binarize_ste(V)
+        # Keep scales in the latent dtype: float32 scales would promote the
+        # whole matmul (and its backward) to float32.
+        sdt = U.dtype
+        u1 = self[f"u1{sfx}"].astype(sdt)
+        u2 = self[f"u2{sfx}"].astype(sdt)
+        v1 = self[f"v1{sfx}"].astype(sdt)
+        v2 = self[f"v2{sfx}"].astype(sdt)
+        xd = x.astype(sdt)
+        h = (xd * v2[None, :]) @ V.T
+        h = h * (v1 * u2)[None, :]
+        return (h @ U.T) * u1[None, :]
+
     def __call__(self, x: mx.array) -> mx.array:
         quantized = bool(self.quantize_on_forward)
-        W_in, W_out = self._branch("", quantized)
-        xd = x.astype(W_in.dtype)
-        y = (xd @ W_in.T) @ W_out.T
+        y = self._apply_branch(x, "", quantized)
         if self.residual:
-            W_in_r, W_out_r = self._branch("_R", quantized)
-            y = y + (xd @ W_in_r.T) @ W_out_r.T
+            y = y + self._apply_branch(x, "_R", quantized)
         y = y.astype(x.dtype)
         if "bias" in self:
             y = y + self["bias"].astype(x.dtype)
@@ -515,10 +541,13 @@ class LoRALittleBitLinear(nn.Module):
         weight = self.linear.dequantized_weight().astype(mx.float32)
         weight = weight + self.scale * (self.lora_a @ self.lora_b).T
         has_bias = "bias" in self.linear
+        # Folded LittleBitLinear has no ``dtype`` attribute; fall back to the
+        # adapter/base weight dtype instead of assuming it exists.
+        dtype = getattr(self.linear, "dtype", self.lora_a.dtype)
         fused = nn.Linear(self.input_dims, self.output_dims, bias=has_bias)
-        fused.weight = weight.astype(self.linear.dtype)
+        fused.weight = weight.astype(dtype)
         if has_bias:
-            fused.bias = self.linear["bias"].astype(self.linear.dtype)
+            fused.bias = self.linear["bias"].astype(dtype)
         return fused
 
     def _extra_repr(self) -> str:
@@ -599,6 +628,16 @@ def remove_lora_layers(model: nn.Module) -> nn.Module:
 # ---------------------------------------------------------------------------
 # Model-level conversion
 # ---------------------------------------------------------------------------
+def _get_module(root: nn.Module, path: str) -> nn.Module:
+    module = root
+    for part in path.split("."):
+        if isinstance(module, (list, tuple)):
+            module = module[int(part)]
+        else:
+            module = module[part]
+    return module
+
+
 def _linear_weight(linear: nn.Module) -> mx.array:
     """Dense ``(out, in)`` weight of a Linear / QuantizedLinear module."""
     if isinstance(linear, nn.QuantizedLinear):
@@ -654,8 +693,7 @@ def quantize_model(
         A list of ``{"path", "in_features", "out_features", "split_dim",
         "residual", "seconds"}`` dicts describing the converted layers.
     """
-    updates = []
-    infos = []
+    selected = []
     for path, module in model.named_modules():
         if not isinstance(module, nn.Linear):
             continue
@@ -665,6 +703,11 @@ def quantize_model(
             continue
         if exclude is not None and exclude(path, module):
             continue
+        selected.append(path)
+
+    infos = []
+    for path in selected:
+        module = _get_module(model, path)
         layer = LittleBitTrainableLinear.from_linear(
             module,
             split_dim=split_dim,
@@ -676,7 +719,13 @@ def quantize_model(
             seed=seed,
             quantize_on_forward=quantize_on_forward,
         )
-        updates.append((path, layer))
+        # Replace immediately and materialize the new factors so the dense
+        # weight and the (lazy) SVD graph for this layer can be freed before
+        # the next one is built. Without this, all layers' SVD graphs and
+        # weights stay alive at once and big models can OOM.
+        model.update_modules(tree_unflatten([(path, layer)]))
+        mx.eval(layer.parameters())
+        del module
         infos.append(
             {
                 "path": path,
@@ -687,8 +736,6 @@ def quantize_model(
                 "seconds": getattr(layer, "_init_seconds", 0.0),
             }
         )
-    if updates:
-        model.update_modules(tree_unflatten(updates))
     return infos
 
 
@@ -846,12 +893,9 @@ def _packed_entries_from_packed(
     out_dims, in_dims = layer.output_dims, layer.input_dims
     for branch in range(layer.branches):
         sfx = "_R" if branch else ""
-        U = unpack_binary(layer.U_packed[branch].view(mx.int32),
-                          (out_dims, layer.split_dim))
-        V = unpack_binary(layer.V_packed[branch].view(mx.int32),
-                          (layer.split_dim, in_dims))
-        entries[f"{prefix}.U{sfx}_packed"] = pack_binary(U)
-        entries[f"{prefix}.V{sfx}_packed"] = pack_binary(V)
+        # Already packed: copy the words instead of unpacking/re-packing.
+        entries[f"{prefix}.U{sfx}_packed"] = layer.U_packed[branch].view(mx.int32)
+        entries[f"{prefix}.V{sfx}_packed"] = layer.V_packed[branch].view(mx.int32)
         entries[f"{prefix}.U{sfx}_shape"] = mx.array(
             [out_dims, layer.split_dim], dtype=mx.int64
         )

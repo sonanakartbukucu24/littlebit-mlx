@@ -46,24 +46,26 @@ def pack_binary(tensor) -> mx.array:
         raise ValueError(f"Expected a 2-D tensor, got shape {tensor.shape}")
 
     rows, cols = tensor.shape
-    t = tensor.astype(mx.int32)
-    # +1 -> 0, -1 -> 1
-    bits = mx.floor_divide(1 - t, 2)
+    # ``x < 0 -> 1`` matches binarize() (0 and positive -> +1) and, unlike
+    # ``(1 - x) // 2``, cannot silently produce out-of-range bit indices for
+    # values that are not exactly -1/+1.
+    bits = (tensor < 0).astype(mx.uint32)
 
     words = (cols + _BITS_PER_WORD - 1) // _BITS_PER_WORD
     pad = words * _BITS_PER_WORD - cols
     if pad:
         # Padding with +1 (bit 0) matches the reference implementation.
         bits = mx.concatenate(
-            [bits, mx.zeros((rows, pad), dtype=mx.int32)], axis=1
+            [bits, mx.zeros((rows, pad), dtype=mx.uint32)], axis=1
         )
 
     bits = bits.reshape(rows, words, _BITS_PER_WORD)
-    weights = mx.left_shift(mx.array([1], dtype=mx.int64), mx.arange(
-        _BITS_PER_WORD, dtype=mx.int64
-    ))
-    packed = (bits.astype(mx.int64) * weights).sum(axis=2)
-    return packed.astype(mx.int32)
+    shifts = mx.arange(_BITS_PER_WORD, dtype=mx.uint32)
+    weights = mx.left_shift(mx.array([1], dtype=mx.uint32), shifts)
+    packed = (bits * weights).sum(axis=2)
+    # uint32 arithmetic keeps this on the GPU-friendly integer path; the
+    # bit pattern is the same int32 word the reference packer writes.
+    return packed.view(mx.int32)
 
 
 def as_uint32(packed: mx.array) -> mx.array:

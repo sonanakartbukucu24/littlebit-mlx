@@ -421,9 +421,12 @@ the adapters are tiny).
   prefill and ~3.5× faster at decode (up to ~5.5× with a 4-bit head).
 * **dtype**: checkpoints written by the LittleBit trainer are `bfloat16`
   (`main.py` converts non‑packed float32 tensors to bf16), and bf16 folding is
-  numerically safe. If you fold a `float16` checkpoint, the reference disables
-  folding to avoid fp16 accumulation overflow; prefer converting such a
-  checkpoint to bf16 first.
+  numerically safe. The loader picks the layer dtype from the checkpoint's
+  dense weights (embeddings/head/norm), not from the scale tensors, so a
+  checkpoint with float32 scales no longer makes every layer run in float32.
+  `float16` checkpoints are executed as `bfloat16` for LittleBit layers: the
+  packed path has no power-of-two scale balancing, and fp16 scale products can
+  overflow to inf/nan.
 * **Strictness**: the loader uses `strict=True` by default, so any key the
   architecture mapping cannot consume raises an error instead of silently
   loading a partially initialized model.

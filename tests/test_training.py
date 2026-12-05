@@ -51,6 +51,74 @@ def _rel_error(a, b):
     return (mx.linalg.norm(a - b) / mx.linalg.norm(b)).item()
 
 
+def test_trainable_forward_matches_dense_factors():
+    mx.random.seed(0)
+    layer = lb.LittleBitTrainableLinear.from_linear(
+        nn.Linear(24, 30, bias=False), split_dim=8, residual=True,
+        dtype=mx.float32,
+    )
+    x = mx.random.normal((3, 24))
+    y = layer(x)
+
+    W_in, W_out = layer._branch("", True)
+    y_ref = (x @ W_in.T) @ W_out.T
+    W_in_r, W_out_r = layer._branch("_R", True)
+    y_ref = y_ref + (x @ W_in_r.T) @ W_out_r.T
+    assert _rel_error(y, y_ref) < 1e-4
+
+
+def test_empty_batch_is_safe():
+    mx.random.seed(0)
+    packed = lb.LittleBitTrainableLinear.from_linear(
+        nn.Linear(16, 20), split_dim=8, dtype=mx.float32
+    ).to_packed(dtype=mx.float32)
+    assert packed(mx.zeros((0, 16))).shape == (0, 20)
+    assert packed(mx.zeros((2, 0, 16))).shape == (2, 0, 20)
+
+    folded = lb.LittleBitLinear(16, 20, 8, bias=True)
+    assert folded(mx.zeros((0, 16))).shape == (0, 20)
+
+
+def test_pack_binary_uses_sign_semantics():
+    # Anything below zero is -1, everything else +1 (like binarize()).
+    raw = mx.array([[-2.0, 3.0, 0.0, -0.5]])
+    expected = mx.array([[-1.0, 1.0, 1.0, -1.0]])
+    assert (
+        lb.pack_binary(raw).tolist() == lb.pack_binary(expected).tolist()
+    )
+    assert lb.unpack_binary(lb.pack_binary(raw), [1, 4]).tolist() == [
+        [-1.0, 1.0, 1.0, -1.0]
+    ]
+
+
+def test_inference_dtype_prefers_dense_weights():
+    from mlx_littlebit.loading import _inference_dtype
+
+    weights = {
+        "model.embed_tokens.weight": mx.zeros((4, 4), dtype=mx.bfloat16),
+        "layer.v1": mx.zeros((4,), dtype=mx.float32),
+    }
+    assert _inference_dtype(weights) == mx.bfloat16
+    weights["model.embed_tokens.weight"] = mx.zeros((4, 4), dtype=mx.float16)
+    # fp16 checkpoints run the LittleBit layers in bf16 (no scale overflow).
+    assert _inference_dtype(weights) == mx.bfloat16
+    weights["model.embed_tokens.weight"] = mx.zeros((4, 4), dtype=mx.float32)
+    assert _inference_dtype(weights) == mx.float32
+
+
+def test_lora_fuse_works_on_folded_layer():
+    mx.random.seed(0)
+    base = lb.LittleBitLinear(16, 20, 6, bias=True)
+    base.W_in = mx.random.normal((6, 16))
+    base.W_out = mx.random.normal((20, 6))
+    base.bias = mx.zeros((20,))
+    lora = base.to_lora(r=4, scale=2.0)
+    lora.lora_b = mx.ones((4, 20))
+    fused = lora.fuse()  # used to raise AttributeError (no `dtype` on base)
+    x = mx.random.normal((2, 16))
+    assert _rel_error(fused(x), lora(x)) < 1e-4
+
+
 def test_binarize_ste_value_and_gradient():
     x = mx.array([-2.0, -0.0, 0.0, 0.5, 3.0])
     q = lb.binarize_ste(x)

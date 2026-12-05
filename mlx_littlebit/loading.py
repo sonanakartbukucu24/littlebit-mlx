@@ -415,6 +415,35 @@ def _default_fold(fold: Optional[bool], options: Optional[dict] = None) -> bool:
     return False
 
 
+_FLOAT_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
+
+
+def _inference_dtype(weights: Dict[str, mx.array], fallback=mx.bfloat16):
+    """Pick the activation dtype from the checkpoint's dense tensors.
+
+    Scale vectors alone are not a reliable hint (they may be stored in float32
+    even for a bf16 model, which would silently make the whole layer run in
+    float32). Prefer well-known dense weights, then any ``*.weight`` tensor.
+
+    float16 is mapped to bfloat16 for LittleBit layers: the packed path does
+    not do the folded path's power-of-two scale balancing, and fp16 scale
+    products can overflow to inf/nan. bf16 has the same exponent range.
+    """
+    for key in ("model.embed_tokens.weight", "lm_head.weight",
+                "model.norm.weight"):
+        value = weights.get(key)
+        if value is not None and value.dtype in _FLOAT_DTYPES:
+            return _safe_dtype(value.dtype)
+    for key, value in weights.items():
+        if key.endswith(".weight") and value.dtype in _FLOAT_DTYPES:
+            return _safe_dtype(value.dtype)
+    return fallback
+
+
+def _safe_dtype(dtype):
+    return mx.bfloat16 if dtype == mx.float16 else dtype
+
+
 def prepare_littlebit_model(
     model: nn.Module,
     weights: Dict[str, mx.array],
@@ -443,6 +472,10 @@ def prepare_littlebit_model(
     leaves = dict(tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module))
     _split_fused_weights_if_needed(leaves, weights)
 
+    # Choose one activation dtype for every converted layer from the dense
+    # checkpoint tensors (see _inference_dtype).
+    inference_dtype = _inference_dtype(weights)
+
     for path, module in leaves.items():
         if not isinstance(module, nn.Linear):
             continue
@@ -452,7 +485,7 @@ def prepare_littlebit_model(
             out_dims, in_dims = module["weight"].shape
             bias_key = f"{path}.bias"
             has_bias = bias_key in weights
-            dtype = weights[f"{path}.v1"].dtype
+            dtype = inference_dtype
 
             if not fold:
                 pf = _extract_packed_factors(weights, path, out_dims, in_dims)
@@ -533,7 +566,7 @@ def prepare_littlebit_model(
                     else:
                         sub_outs.append(weights[f"{sp}.U"].shape[0])
                 has_bias = all(f"{sp}.bias" in weights for sp in sub_paths)
-                dtype = weights[f"{sub_paths[0]}.v1"].dtype
+                dtype = inference_dtype
 
                 if not fold:
                     sub_layers = []
@@ -546,7 +579,7 @@ def prepare_littlebit_model(
                                 output_dims=sub_out,
                                 split_dim=pf["split"],
                                 residual=pf["residual"],
-                                dtype=weights[f"{sp}.v1"].dtype,
+                                dtype=inference_dtype,
                                 bias=sub_bias,
                             )
                         )
@@ -554,7 +587,7 @@ def prepare_littlebit_model(
                         weights[f"{prefix}.V_packed"] = pf["V_packed"]
                         weights[f"{prefix}.U_packed"] = pf["U_packed"]
                         weights[f"{prefix}.v2"] = pf["v2"].astype(
-                            weights[f"{sp}.v1"].dtype
+                            inference_dtype
                         )
                         weights[f"{prefix}.v1u2"] = pf["v1u2"]
                         weights[f"{prefix}.u1"] = pf["u1"]

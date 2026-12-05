@@ -242,6 +242,8 @@ def binary_matmul(x: mx.array, packed: mx.array, out_dims: int) -> mx.array:
     in_dims = x.shape[-1]
     lead = x.shape[:-1]
     x2 = x.reshape(-1, in_dims)
+    if x2.shape[0] == 0:
+        return mx.zeros((*lead, out_dims), dtype=x.dtype)
     w = as_uint32(packed)[None]
     if x2.shape[0] <= MAX_M:
         out = _binary_matmul(x2[None], w, in_dims)[0]
@@ -309,6 +311,10 @@ class LittleBitPackedLinear(nn.Module):
         lead = x.shape[:-1]
         x2 = x.reshape(-1, self.input_dims)
         M = x2.shape[0]
+        if M == 0:
+            # The Metal sources declare ``float acc[M]``; M=0 would be an
+            # invalid kernel instantiation.
+            return mx.zeros((*lead, self.output_dims), dtype=x.dtype)
         xt = x2.astype(self.dtype)
 
         if M <= MAX_M:
