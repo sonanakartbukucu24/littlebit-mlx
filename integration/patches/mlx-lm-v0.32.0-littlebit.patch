@@ -2518,10 +2518,10 @@ index 0000000..6e24e11
 +]
 diff --git a/mlx_lm/littlebit/training.py b/mlx_lm/littlebit/training.py
 new file mode 100644
-index 0000000..af03b52
+index 0000000..ba6db3f
 --- /dev/null
 +++ b/mlx_lm/littlebit/training.py
-@@ -0,0 +1,1129 @@
+@@ -0,0 +1,1133 @@
 +"""Quantization, QAT and LoRA building blocks for LittleBit.
 +
 +The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
@@ -2831,10 +2831,14 @@ index 0000000..af03b52
 +        if quantized:
 +            U = binarize_ste(U)
 +            V = binarize_ste(V)
-+            u1 = self[f"u1{sfx}"].astype(mx.float32)
-+            u2 = self[f"u2{sfx}"].astype(mx.float32)
-+            v1 = self[f"v1{sfx}"].astype(mx.float32)
-+            v2 = self[f"v2{sfx}"].astype(mx.float32)
++            # Keep the factors in the latent dtype; mixing in float32 scales
++            # would silently promote the whole matmul (and its backward) to
++            # float32, which is several times slower and uses more memory.
++            sdt = U.dtype
++            u1 = self[f"u1{sfx}"].astype(sdt)
++            u2 = self[f"u2{sfx}"].astype(sdt)
++            v1 = self[f"v1{sfx}"].astype(sdt)
++            v2 = self[f"v2{sfx}"].astype(sdt)
 +            W_in = v1[:, None] * V * v2[None, :]
 +            W_out = u1[:, None] * U * u2[None, :]
 +        else:

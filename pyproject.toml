@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["numpy", "pytest"]
+train = ["datasets"]
 
 [project.scripts]
 mlx-littlebit-convert = "mlx_littlebit.convert:main"
