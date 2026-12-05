@@ -299,10 +299,15 @@ model, littlebit_config = lb.quantize_model(
 lb.save_model("littlebit-model", model)   # same name/signature as mlx_lm
 ```
 
-Every `nn.Linear` becomes a `LittleBitTrainableLinear` initialized from a
+Every `nn.Linear` (including an already `nn.QuantizedLinear` layer, which is
+dequantized first) becomes a `LittleBitTrainableLinear` initialized from a
 truncated (randomized) SVD of its weight; embeddings, norms and `lm_head` stay
 dense, exactly like the reference checkpoints. `split_dim` can be given
 explicitly instead of a bit budget.
+
+Models loaded with `head_bits` (group-quantized embeddings/`lm_head`) can be
+saved again: `save_model` records the quantization settings in `config.json`
+and the loader recreates the quantized modules before loading their weights.
 
 ### QAT
 

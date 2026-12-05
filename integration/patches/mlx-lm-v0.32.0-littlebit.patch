@@ -126,10 +126,10 @@ index 0000000..e7dac61
 +]
 diff --git a/mlx_lm/littlebit/api.py b/mlx_lm/littlebit/api.py
 new file mode 100644
-index 0000000..96236e4
+index 0000000..8096c0c
 --- /dev/null
 +++ b/mlx_lm/littlebit/api.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,300 @@
 +"""Drop-in entry points that dispatch on the model/checkpoint contents.
 +
 +The rest of the package implements LittleBit-specific machinery.  This module
@@ -253,6 +253,7 @@ index 0000000..96236e4
 +    *,
 +    donate_model: bool = False,
 +    dtype: mx.Dtype = mx.bfloat16,
++    extra_littlebit_config: Optional[Dict] = None,
 +) -> None:
 +    """``mlx_lm.utils.save_model`` that serializes LittleBit models correctly.
 +
@@ -262,7 +263,11 @@ index 0000000..96236e4
 +    """
 +    if has_littlebit_layers(model):
 +        _save_littlebit_checkpoint(
-+            save_path, model, dtype=dtype, donate_model=donate_model
++            save_path,
++            model,
++            dtype=dtype,
++            donate_model=donate_model,
++            extra_littlebit_config=extra_littlebit_config,
 +        )
 +        return
 +    import inspect
@@ -1311,10 +1316,10 @@ index 0000000..534ecc5
 +]
 diff --git a/mlx_lm/littlebit/layer.py b/mlx_lm/littlebit/layer.py
 new file mode 100644
-index 0000000..4c4f5dd
+index 0000000..7479d70
 --- /dev/null
 +++ b/mlx_lm/littlebit/layer.py
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,476 @@
 +"""LittleBit inference layers and factor folding for MLX.
 +
 +A LittleBit linear layer replaces a dense weight ``W`` with two binarized
@@ -1513,10 +1518,15 @@ index 0000000..4c4f5dd
 +            self.bias = mx.zeros((output_dims,))
 +
 +    def __call__(self, x: mx.array) -> mx.array:
-+        y = x @ self["W_in"].T
++        W_in = self["W_in"]
++        # float16 activations with bfloat16 folded factors (possible when a
++        # float16 checkpoint is loaded as bf16) would otherwise promote the
++        # matmul to float32. Compute in the factor dtype and cast back.
++        y = x.astype(W_in.dtype) @ W_in.T
 +        y = y @ self["W_out"].T
++        y = y.astype(x.dtype)
 +        if "bias" in self:
-+            y = y + self["bias"]
++            y = y + self["bias"].astype(x.dtype)
 +        return y
 +
 +    def dequantized_weight(self) -> mx.array:
@@ -1788,10 +1798,10 @@ index 0000000..4c4f5dd
 +]
 diff --git a/mlx_lm/littlebit/loading.py b/mlx_lm/littlebit/loading.py
 new file mode 100644
-index 0000000..9e0f0c9
+index 0000000..d092003
 --- /dev/null
 +++ b/mlx_lm/littlebit/loading.py
-@@ -0,0 +1,765 @@
+@@ -0,0 +1,788 @@
 +"""Load Hugging Face LittleBit checkpoints into MLX / mlx-lm models.
 +
 +The LittleBit training code saves, for every quantized ``nn.Linear``, the
@@ -1944,7 +1954,8 @@ index 0000000..9e0f0c9
 +# Weight handling
 +# ---------------------------------------------------------------------------
 +def _load_weights(model_path: Path) -> Dict[str, mx.array]:
-+    weight_files = sorted(model_path.glob("model*.safetensors"))
++    # Match the detection path: any safetensors file counts as a shard.
++    weight_files = sorted(model_path.glob("*.safetensors"))
 +    if not weight_files:
 +        raise FileNotFoundError(
 +            f"No model*.safetensors files found in {model_path}"
@@ -2519,6 +2530,28 @@ index 0000000..9e0f0c9
 +        )
 +
 +    model.eval()
++
++    # Dense modules (embedding/lm_head) may have been group-quantized when the
++    # checkpoint was created (e.g. a `head_bits=8` model saved back). mlx-lm
++    # stores that as config["quantization"]; apply it before loading weights so
++    # the QuantizedLinear/Embedding modules exist to receive scales/biases.
++    quantization = None if head_bits else config.get("quantization")
++    if isinstance(quantization, dict) and quantization:
++        def class_predicate(path, module):
++            if path in quantization:
++                return quantization[path]
++            if not hasattr(module, "to_quantized"):
++                return False
++            return f"{path}.scales" in weights
++
++        nn.quantize(
++            model,
++            group_size=quantization.get("group_size", 64),
++            bits=quantization.get("bits", 4),
++            mode=quantization.get("mode", "affine"),
++            class_predicate=class_predicate,
++        )
++
 +    model.load_weights(list(weights.items()), strict=strict)
 +
 +    if head_bits:
@@ -2559,10 +2592,10 @@ index 0000000..9e0f0c9
 +]
 diff --git a/mlx_lm/littlebit/training.py b/mlx_lm/littlebit/training.py
 new file mode 100644
-index 0000000..d56330b
+index 0000000..c5ca3ee
 --- /dev/null
 +++ b/mlx_lm/littlebit/training.py
-@@ -0,0 +1,1177 @@
+@@ -0,0 +1,1210 @@
 +"""Quantization, QAT and LoRA building blocks for LittleBit.
 +
 +The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
@@ -3260,7 +3293,7 @@ index 0000000..d56330b
 +    """
 +    selected = []
 +    for path, module in model.named_modules():
-+        if not isinstance(module, nn.Linear):
++        if not isinstance(module, (nn.Linear, nn.QuantizedLinear)):
 +            continue
 +        if skip_lm_head and path.endswith("lm_head"):
 +            continue
@@ -3476,6 +3509,35 @@ index 0000000..d56330b
 +    return entries
 +
 +
++def _quantization_config(model: nn.Module) -> Optional[Dict]:
++    """Describe group-quantized dense modules (e.g. a quantized head).
++
++    LittleBit leaves embeddings/``lm_head`` dense, but users may quantize them
++    with ``nn.quantize`` (``head_bits=...``). Saving must record that in
++    ``config.json`` so the loader recreates the same module types before
++    loading their scales/biases.
++    """
++    entries = {}
++    for path, module in model.named_modules():
++        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
++            entries[path] = {
++                "group_size": module.group_size,
++                "bits": module.bits,
++                "mode": module.mode,
++            }
++    if not entries:
++        return None
++    value = next(iter(entries.values()))
++    config = {
++        "group_size": value["group_size"],
++        "bits": value["bits"],
++        "mode": value["mode"],
++    }
++    if len({tuple(e.values()) for e in entries.values()}) > 1:
++        config.update(entries)  # per-layer overrides, mlx-lm style
++    return config
++
++
 +def has_littlebit_layers(model: nn.Module) -> bool:
 +    """``True`` when ``model`` contains an instantiated LittleBit linear."""
 +    return any(
@@ -3646,6 +3708,10 @@ index 0000000..d56330b
 +    if config is not None:
 +        config = dict(config)
 +        config.pop("quantization_config", None)
++        if "quantization" not in config:
++            quantized = _quantization_config(model)
++            if quantized:
++                config["quantization"] = quantized
 +        (save_path / "config.json").write_text(
 +            json.dumps(config, indent=2), encoding="utf-8"
 +        )
@@ -4175,10 +4241,10 @@ index 0000000..a95333a
 +    assert config["littlebit"]["converted_layers"] > 0
 diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
 new file mode 100644
-index 0000000..3fcc4ae
+index 0000000..29bc745
 --- /dev/null
 +++ b/tests/test_littlebit_training.py
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,456 @@
 +"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 +
 +import math
@@ -4285,6 +4351,65 @@ index 0000000..3fcc4ae
 +    assert _inference_dtype(weights) == mx.bfloat16
 +    weights["model.embed_tokens.weight"] = mx.zeros((4, 4), dtype=mx.float32)
 +    assert _inference_dtype(weights) == mx.float32
++
++
++def test_folded_layer_keeps_fp16_input_dtype():
++    layer = lb.LittleBitLinear(16, 20, 6, bias=True)
++    layer.W_in = mx.random.normal((6, 16)).astype(mx.bfloat16)
++    layer.W_out = mx.random.normal((20, 6)).astype(mx.bfloat16)
++    layer.bias = mx.zeros((20,), dtype=mx.bfloat16)
++    y = layer(mx.random.normal((2, 16)).astype(mx.float16))
++    assert y.dtype == mx.float16
++
++
++def test_quantize_model_converts_quantized_linears():
++    model = _tiny_llama()
++    nn.quantize(
++        model,
++        group_size=32,
++        bits=4,
++        class_predicate=lambda path, module: isinstance(module, nn.Linear)
++        and path.endswith("q_proj"),
++    )
++    assert any(
++        isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()
++    )
++    model, info = lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    assert info["converted_layers"] > 0
++    assert not any(
++        isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()
++    )
++
++
++def test_quantized_head_checkpoint_roundtrip(tmp_path: Path):
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    dst = tmp_path / "lb"
++    lb.save_model(dst, model)
++
++    with_head, _ = lb.load_model(dst, head_bits=8)
++    assert isinstance(with_head.model.embed_tokens, nn.QuantizedEmbedding)
++    assert isinstance(with_head.lm_head, nn.QuantizedLinear)
++
++    dst2 = tmp_path / "lb-head"
++    lb.save_model(dst2, with_head)
++    reloaded, config = lb.load_model(dst2)
++    assert isinstance(reloaded.model.embed_tokens, nn.QuantizedEmbedding)
++    assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
++    assert "quantization" in config
++    assert config["quantization"]["bits"] == 8
++
++    tokens = mx.array([[1, 2, 3]])
++    assert _rel_error(reloaded(tokens), with_head(tokens)) < 5e-3
++
++
++def test_load_weights_accepts_any_safetensors_name(tmp_path: Path):
++    from mlx_lm.littlebit.loading import _load_weights
++
++    mx.save_safetensors(
++        str(tmp_path / "weights-00001.safetensors"), {"a": mx.zeros((2,))}
++    )
++    assert set(_load_weights(tmp_path)) == {"a"}
 +
 +
 +def test_lora_fuse_works_on_folded_layer():

@@ -121,6 +121,7 @@ def save_model(
     *,
     donate_model: bool = False,
     dtype: mx.Dtype = mx.bfloat16,
+    extra_littlebit_config: Optional[Dict] = None,
 ) -> None:
     """``mlx_lm.utils.save_model`` that serializes LittleBit models correctly.
 
@@ -130,7 +131,11 @@ def save_model(
     """
     if has_littlebit_layers(model):
         _save_littlebit_checkpoint(
-            save_path, model, dtype=dtype, donate_model=donate_model
+            save_path,
+            model,
+            dtype=dtype,
+            donate_model=donate_model,
+            extra_littlebit_config=extra_littlebit_config,
         )
         return
     import inspect

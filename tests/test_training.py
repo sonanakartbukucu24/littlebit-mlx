@@ -106,6 +106,65 @@ def test_inference_dtype_prefers_dense_weights():
     assert _inference_dtype(weights) == mx.float32
 
 
+def test_folded_layer_keeps_fp16_input_dtype():
+    layer = lb.LittleBitLinear(16, 20, 6, bias=True)
+    layer.W_in = mx.random.normal((6, 16)).astype(mx.bfloat16)
+    layer.W_out = mx.random.normal((20, 6)).astype(mx.bfloat16)
+    layer.bias = mx.zeros((20,), dtype=mx.bfloat16)
+    y = layer(mx.random.normal((2, 16)).astype(mx.float16))
+    assert y.dtype == mx.float16
+
+
+def test_quantize_model_converts_quantized_linears():
+    model = _tiny_llama()
+    nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda path, module: isinstance(module, nn.Linear)
+        and path.endswith("q_proj"),
+    )
+    assert any(
+        isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()
+    )
+    model, info = lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    assert info["converted_layers"] > 0
+    assert not any(
+        isinstance(m, nn.QuantizedLinear) for _, m in model.named_modules()
+    )
+
+
+def test_quantized_head_checkpoint_roundtrip(tmp_path: Path):
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    dst = tmp_path / "lb"
+    lb.save_model(dst, model)
+
+    with_head, _ = lb.load_model(dst, head_bits=8)
+    assert isinstance(with_head.model.embed_tokens, nn.QuantizedEmbedding)
+    assert isinstance(with_head.lm_head, nn.QuantizedLinear)
+
+    dst2 = tmp_path / "lb-head"
+    lb.save_model(dst2, with_head)
+    reloaded, config = lb.load_model(dst2)
+    assert isinstance(reloaded.model.embed_tokens, nn.QuantizedEmbedding)
+    assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
+    assert "quantization" in config
+    assert config["quantization"]["bits"] == 8
+
+    tokens = mx.array([[1, 2, 3]])
+    assert _rel_error(reloaded(tokens), with_head(tokens)) < 5e-3
+
+
+def test_load_weights_accepts_any_safetensors_name(tmp_path: Path):
+    from mlx_littlebit.loading import _load_weights
+
+    mx.save_safetensors(
+        str(tmp_path / "weights-00001.safetensors"), {"a": mx.zeros((2,))}
+    )
+    assert set(_load_weights(tmp_path)) == {"a"}
+
+
 def test_lora_fuse_works_on_folded_layer():
     mx.random.seed(0)
     base = lb.LittleBitLinear(16, 20, 6, bias=True)

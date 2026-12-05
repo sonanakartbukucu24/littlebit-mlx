@@ -196,10 +196,15 @@ class LittleBitLinear(nn.Module):
             self.bias = mx.zeros((output_dims,))
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = x @ self["W_in"].T
+        W_in = self["W_in"]
+        # float16 activations with bfloat16 folded factors (possible when a
+        # float16 checkpoint is loaded as bf16) would otherwise promote the
+        # matmul to float32. Compute in the factor dtype and cast back.
+        y = x.astype(W_in.dtype) @ W_in.T
         y = y @ self["W_out"].T
+        y = y.astype(x.dtype)
         if "bias" in self:
-            y = y + self["bias"]
+            y = y + self["bias"].astype(x.dtype)
         return y
 
     def dequantized_weight(self) -> mx.array:

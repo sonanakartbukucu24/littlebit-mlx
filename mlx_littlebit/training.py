@@ -695,7 +695,7 @@ def quantize_model(
     """
     selected = []
     for path, module in model.named_modules():
-        if not isinstance(module, nn.Linear):
+        if not isinstance(module, (nn.Linear, nn.QuantizedLinear)):
             continue
         if skip_lm_head and path.endswith("lm_head"):
             continue
@@ -911,6 +911,35 @@ def _packed_entries_from_packed(
     return entries
 
 
+def _quantization_config(model: nn.Module) -> Optional[Dict]:
+    """Describe group-quantized dense modules (e.g. a quantized head).
+
+    LittleBit leaves embeddings/``lm_head`` dense, but users may quantize them
+    with ``nn.quantize`` (``head_bits=...``). Saving must record that in
+    ``config.json`` so the loader recreates the same module types before
+    loading their scales/biases.
+    """
+    entries = {}
+    for path, module in model.named_modules():
+        if isinstance(module, (nn.QuantizedLinear, nn.QuantizedEmbedding)):
+            entries[path] = {
+                "group_size": module.group_size,
+                "bits": module.bits,
+                "mode": module.mode,
+            }
+    if not entries:
+        return None
+    value = next(iter(entries.values()))
+    config = {
+        "group_size": value["group_size"],
+        "bits": value["bits"],
+        "mode": value["mode"],
+    }
+    if len({tuple(e.values()) for e in entries.values()}) > 1:
+        config.update(entries)  # per-layer overrides, mlx-lm style
+    return config
+
+
 def has_littlebit_layers(model: nn.Module) -> bool:
     """``True`` when ``model`` contains an instantiated LittleBit linear."""
     return any(
@@ -1081,6 +1110,10 @@ def save_littlebit_checkpoint(
     if config is not None:
         config = dict(config)
         config.pop("quantization_config", None)
+        if "quantization" not in config:
+            quantized = _quantization_config(model)
+            if quantized:
+                config["quantization"] = quantized
         (save_path / "config.json").write_text(
             json.dumps(config, indent=2), encoding="utf-8"
         )

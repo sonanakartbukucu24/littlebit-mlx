@@ -56,10 +56,8 @@ def compute_perplexity(
             break
 
         chunk = mx.array(token_ids[begin:end])[None]
-        logits = model(chunk)[0].astype(mx.float32)
-
-        # Predict token t+1 from position t
-        shift_logits = logits[:-1]
+        # Predict token t+1 from position t; slice before the float32 cast.
+        shift_logits = model(chunk)[0][:-1].astype(mx.float32)
         shift_labels = chunk[0, 1:]
         log_probs = shift_logits - mx.logsumexp(shift_logits, axis=-1, keepdims=True)
         nll = -mx.take_along_axis(log_probs, shift_labels[:, None], axis=-1).squeeze(-1)

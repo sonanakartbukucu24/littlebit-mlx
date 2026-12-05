@@ -19,7 +19,6 @@ Usage::
 """
 
 import argparse
-import json
 import shutil
 import time
 from pathlib import Path
@@ -80,11 +79,14 @@ def quantize(
         raise ValueError(f"No nn.Linear layers found in {model_path}")
 
     dst = Path(dst)
-    save_model(dst, model, dtype=dtype)
-    config["source_model"] = str(model_path)
-    config["quantize_seconds"] = round(time.time() - started, 2)
-    (dst / "littlebit_config.json").write_text(
-        json.dumps(config, indent=2), encoding="utf-8"
+    save_model(
+        dst,
+        model,
+        dtype=dtype,
+        extra_littlebit_config={
+            "source_model": str(model_path),
+            "quantize_seconds": round(time.time() - started, 2),
+        },
     )
 
     tokenizer_source = Path(model_path)

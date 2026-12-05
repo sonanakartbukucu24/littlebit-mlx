@@ -150,7 +150,8 @@ def _safetensors_keys(path: Path):
 # Weight handling
 # ---------------------------------------------------------------------------
 def _load_weights(model_path: Path) -> Dict[str, mx.array]:
-    weight_files = sorted(model_path.glob("model*.safetensors"))
+    # Match the detection path: any safetensors file counts as a shard.
+    weight_files = sorted(model_path.glob("*.safetensors"))
     if not weight_files:
         raise FileNotFoundError(
             f"No model*.safetensors files found in {model_path}"
@@ -725,6 +726,28 @@ def load_littlebit_model(
         )
 
     model.eval()
+
+    # Dense modules (embedding/lm_head) may have been group-quantized when the
+    # checkpoint was created (e.g. a `head_bits=8` model saved back). mlx-lm
+    # stores that as config["quantization"]; apply it before loading weights so
+    # the QuantizedLinear/Embedding modules exist to receive scales/biases.
+    quantization = None if head_bits else config.get("quantization")
+    if isinstance(quantization, dict) and quantization:
+        def class_predicate(path, module):
+            if path in quantization:
+                return quantization[path]
+            if not hasattr(module, "to_quantized"):
+                return False
+            return f"{path}.scales" in weights
+
+        nn.quantize(
+            model,
+            group_size=quantization.get("group_size", 64),
+            bits=quantization.get("bits", 4),
+            mode=quantization.get("mode", "affine"),
+            class_predicate=class_predicate,
+        )
+
     model.load_weights(list(weights.items()), strict=strict)
 
     if head_bits:
