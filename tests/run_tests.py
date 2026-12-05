@@ -334,7 +334,7 @@ def test_end_to_end_packed_load():
         root = Path(tmp) / "tiny-littlebit"
         cfg, expected_dense, nq = _make_synthetic_checkpoint(root)
 
-        model, config = lb.load_littlebit_model(root, fold=False)
+        model, config = lb.load_model(root, fold=False)
         assert config["littlebit"]["mode"] == "packed"
         assert config["littlebit"]["converted_layers"] == nq
         n_packed = sum(
@@ -360,7 +360,7 @@ def test_head_quantization():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "tiny-littlebit"
         cfg, _, _ = _make_synthetic_checkpoint(root)
-        model, config = lb.load_littlebit_model(
+        model, config = lb.load_model(
             root, fold=False, head_bits=8, head_group_size=32
         )
         assert config["littlebit"]["head_bits"] == 8

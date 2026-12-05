@@ -18,7 +18,6 @@ import functools
 import site
 from pathlib import Path
 
-from .loading import is_littlebit_checkpoint, load_littlebit_model
 from .layer import LittleBitLinear, LittleBitPackedLinear
 
 _PTH_NAME = "mlx_littlebit_autopatch.pth"
@@ -40,28 +39,38 @@ def patch_mlx() -> None:
 
 
 def patch_mlx_lm() -> None:
-    """Teach ``mlx_lm.utils.load_model`` to load LittleBit checkpoints."""
+    """Make mlx-lm's load/save/quantize entry points LittleBit-aware.
+
+    Only the ``mlx_lm.utils`` functions are replaced; each dispatcher forwards
+    to the original implementation when the checkpoint/model is not LittleBit,
+    so existing mlx-lm behavior is untouched.
+    """
     import mlx_lm.utils as utils
 
     if getattr(utils, "_mlx_littlebit_patched", False):
         return
 
-    original_load_model = utils.load_model
+    from . import api
 
-    @functools.wraps(original_load_model)
-    def load_model(*args, **kwargs):
-        # Pass through the caller's exact arguments; ``load_littlebit_model``
-        # mirrors mlx-lm's signature. Keeping ``*args, **kwargs`` makes the
-        # patch survive new optional parameters added by mlx-lm releases.
-        model_path = args[0] if args else kwargs.get("model_path")
-        if model_path is not None and is_littlebit_checkpoint(
-            model_path, kwargs.get("model_config")
-        ):
-            return load_littlebit_model(*args, **kwargs)
-        return original_load_model(*args, **kwargs)
+    utils._mlx_littlebit_originals = {
+        name: getattr(utils, name)
+        for name in (
+            "load_model",
+            "save_model",
+            "save",
+            "quantize_model",
+            "dequantize_model",
+        )
+        if hasattr(utils, name)
+    }
 
-    load_model._mlx_littlebit_patched = True
-    utils.load_model = load_model
+    for name in ("load_model", "save_model", "save", "quantize_model",
+                 "dequantize_model"):
+        replacement = getattr(api, name, None)
+        if replacement is not None and hasattr(utils, name):
+            setattr(utils, name, functools.wraps(
+                utils._mlx_littlebit_originals[name]
+            )(replacement))
     utils._mlx_littlebit_patched = True
 
 

@@ -1,6 +1,6 @@
 # PROGRESS — mlx-littlebit
 
-Son güncelleme: 2026-12-04
+Son güncelleme: 2026-12-05
 
 ## Nerede çalışıyoruz
 
@@ -33,18 +33,20 @@ y = u1 · ( ( (x·v2) @ Vᵀ) · (v1·u2) ) @ Uᵀ  (+ residual çifti)
 | `mlx_littlebit/binary.py` | `pack_binary` / `unpack_binary` (int32, 32 değer/kelime, LSB‑first; referans packer ile birebir) |
 | `mlx_littlebit/kernels.py` | Decode için SIMD-group GEMV (`binary_matmul`, `M <= 8`, çıktı satırı başına tam paralel), prefill için 64×64 `simdgroup_matrix` tiled GEMM (`binary_matmul_tiled`, ölçekler + branch toplamı kernel içinde). Tasarım `littlebit_mlx` portundan uyarlanmıştır (CC BY-NC 4.0 atıfı dosyada). |
 | `mlx_littlebit/layer.py` | `LittleBitLinear`, `fold_factors` / `fold_littlebit` (`safe_fp16` dahil), `LittleBitPackedLinear` (G=1/2 dallı stacked `uint32` paketli depolama), `FusedLittleBitPackedLinear` |
-| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; varsayılan `fold=False` packed / `fold=True` dense mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_littlebit_model()` |
+| `mlx_littlebit/loading.py` | LittleBit checkpoint tespiti; varsayılan `fold=False` packed / `fold=True` dense mod; `qkv_proj`/`gate_up_proj` <-> ayrı projeksiyon eşlemesi; `load_model()` (LittleBit tespitinde otomatik) |
 | `mlx_littlebit/patch.py` | `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear`, `mlx_lm.utils.load_model` yaması, `MLX_LITTLEBIT_AUTO_PATCH=1` & `.pth` yardımcısı |
 | `mlx_littlebit/convert.py` | LittleBit → dense MLX safetensors (`--tie-embeddings` ve bellek optimizasyonlu), CLI |
 | `mlx_littlebit/benchmark.py` | Folded vs packed benchmark CLI (load, RAM, prefill/decode tok/s) |
 | `mlx_littlebit/perplexity.py` | Kayan pencereli perplexity değerlendirme CLI |
-| `tests/run_tests.py`, `tests/test_mlx_littlebit.py` | NumPy referanslı testler + `pytest` paketi (sentetik fixture + gerçek model `skipif`) |
+| `mlx_littlebit/training.py` | Eğitilebilir `LittleBitTrainableLinear` (STE'li QAT), SVD init, `quantize_model`, `prepare_qat`/`set_qat`, `dequantize_model`, LoRA (`to_lora` / `apply_lora`), HF LittleBit formatında `save_model`/`save` |
+| `mlx_littlebit/quantize.py` | Dense MLX modelini LittleBit'e çeviren CLI (`python -m mlx_littlebit.quantize`) |
+| `tests/run_tests.py`, `tests/test_mlx_littlebit.py`, `tests/test_training.py` | NumPy referanslı testler + eğitim/QAT/LoRA testleri (44 pytest) |
 | `scripts/run_real_model.py`, `scripts/probe_real_model.py` | Gerçek checkpoint çalıştırma, bellek/hız ölçümü ve PPL/prompt testi |
 | `README.md`, `pyproject.toml`, `LICENSE`, `.github/workflows/ci.yml` | Dokümantasyon, `0.2.0` paketleme/CLI girişleri, MIT + CC BY-NC 4.0 atıfı, GitHub Actions CI |
 
 Mod seçimi (v0.5'ten itibaren):
 - Varsayılan: **packed** (`fold=False`, 2.98 GB); Metal kerneller.
-- Folded: `load_littlebit_model(..., fold=True)` veya `MLX_LITTLEBIT_PACKED=0`
+- Folded: `load_model(..., fold=True)` veya `MLX_LITTLEBIT_PACKED=0`
   (dense bf16 `W_in`/`W_out`, 9.91 GB).
 - Gelişmiş kullanım: `import mlx_littlebit; mlx_littlebit.patch()` sonrası
   normal `mlx_lm.load(...)` / `mlx_lm.generate(...)`.
@@ -190,6 +192,69 @@ Head-bit trade-off'u (aynı README korpusu, 3222 token; packed taban 126.19):
 
 Öneri: kalite öncelikli `head_bits=8`, hız öncelikli `head_bits=4`;
 2–3 bit kaliteyi belirgin bozuyor.
+
+## Eğitim / QAT / LoRA (2026-12-05)
+
+Inference katmanları statik (paketli bitler Metal kernellerle çalışır), bu
+yüzden eğitim için ayrı bir katman eklendi:
+
+- **`LittleBitTrainableLinear`**: `U`, `V` (latent, SVD'den init) ve
+  `u1,u2,v1,v2` skalerleri normal `mlx.core` parametreleri. QAT modunda
+  forward'da `binarize_ste` kullanılır: ileri `sign`, geri kimlik (STE).
+  QAT kapalıyken düz low-rank `x @ Vᵀ @ Uᵀ` çalışır (SVD ısınması).
+- **Init**: `randomized_svd` (GPU matmul + CPU'da küçük QR/SVD) ile
+  `split_dim` rank'li ayrışım; ölçekler `fit_scales` ALS ile uydurulur.
+  `split_dim_for_bitrate` eff-bit → latent genişliği (32'nin katına yuvarlar).
+- **`quantize_model`**: `nn.Linear` yapraklarını katman katman dönüştürür;
+  `lm_head`/embedding/norm dense kalır (referansla aynı). mlx-lm'in
+  `quantize_model(model, config, group_size, bits, ...)` çağrısı verilirse
+  orijinal mlx-lm uygulamasına delege edilir; aksi halde LittleBit dönüşümü
+  yapılıp `(model, config)` döner (çıktı sözleşmesi aynı). Açık seçim için
+  mlx-lm'in mevcut parametresi kullanılıyor: `mode="littlebit"` (veya
+  `"little-bit"`/`"little_bit"`/`"lb"`); `mode="affine"` vb. stok yolu korur.
+  `eff_bit`/`split_dim`/`residual` config dict'inden de okunur, ör.
+  `quantize_model(model, {"eff_bit": 0.55, "residual": True}, None, None,
+  mode="littlebit")`.
+- **`prepare_qat`**: `model.freeze()` + sadece faktor/ölçek (ve istenirse bias)
+  `unfreeze`; böylece `nn.value_and_grad` ve herhangi bir `mlx.optimizers`
+  optimizer doğrudan çalışır. Ayrı bir `qat()` fonksiyonu bilinçli olarak yok.
+- **LoRA**: katmanlarda `to_lora` var; mlx-lm'in
+  `linear_to_lora_layers`'ı `hasattr(layer, "to_lora")` ile bulup sarıyor.
+  `lora_a`/`lora_b` isim-şekilleri standart, `fuse()` destekli.
+  `apply_lora` / `remove_lora_layers` bağımsız kullanım için eklendi.
+- **Kaydetme**: `save_model`/`save` (mlx-lm ile aynı isim ve sıra) modelde
+  LittleBit katmanı görürse referans HF formatını yazar
+  (`U_packed/V_packed`, `U_shape/V_shape`, `u1/u2/v1/v2`, `_R` çifti,
+  `littlebit_config.json`, `model.safetensors.index.json`); başka modeller
+  orijinal mlx-lm koduna gider.
+- **API ilkesi**: paralel `*_littlebit_*` fonksiyonları yok. `load`,
+  `load_model`, `save`, `save_model`, `quantize_model`, `dequantize_model`
+  checkpoint/model içeriğine bakıp yönlendiriyor; `patch()` veya gömülü
+  mlx-lm'de aynısı `mlx_lm.utils.*` için de geçerli.
+- **Mevcut checkpoint'i eğitme**: `dequantize_model(model)` paketli bitleri
+  eğitilebilir latentlere çevirir; ardından `prepare_qat`.
+- **`python -m mlx_littlebit.quantize`** dense → LittleBit CLI (mlx-lm
+  `load` + `quantize_model` + `save_model`).
+
+Doğrulama: `pytest` 46 passed; sentetik llama üzerinde quantize → save →
+`load_model` logit farkı `~8e-3` (ölçek 1.86); stock mlx-lm LoRA
+dönüşümü yalnızca `lora_a/lora_b` bırakıyor; packed → trainable roundtrip
+`<1e-4`. Not: `residual=True` bit oranını yaklaşık ikiye katlar; `eff_bit`
+tek faktor çifti için yorumlanır.
+
+**QAT bellek maliyeti (önemli):** eğitilebilir latentler her *bit* için bir
+float parametre tutar; yani paketli faktor boyutunun fp32'de ~32×, bf16'da
+~16×. 8B 0.55bpw checkpoint'te ~0.65 GB paketli faktor → bf16'da ~10 GB latent
+(+ aktivasyon/optimizer), 16 GB makinede 8B QAT pratik değil. 16 GB için
+≤1–2B modellerde QAT, büyük modellerde paketli taban üzerine LoRA uygundur.
+
+Bu katman ayrıca kaynak ağaçlarına da gömüldü: `mlx.nn` altında
+`LittleBitTrainableLinear`, `quantize_model`, `prepare_qat`, `apply_lora` ve
+diğer eğitim yardımcıları; `mlx_lm.littlebit` aynı API. Gömülü mlx-lm'de
+`mlx_lm.utils.save_model/load_model/dequantize_model` ve `quantize_model`
+checkpoint/model içeriğine bakıp yönlendiriyor. Gömülü testler: 45 passed,
+1 skipped. `integration/patches/*.patch` yeniden üretildi ve
+`packages/dist` wheel'leri (`post2`) bu sürümle yeniden derlendi.
 
 ## Yeniden üretim notları
 

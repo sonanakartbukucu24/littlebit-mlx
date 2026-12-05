@@ -257,7 +257,7 @@ def test_end_to_end_folded_and_packed(synthetic_checkpoint):
     if not HAS_METAL:
         pytest.skip("packed path needs a Metal GPU")
 
-    model_p, cfg_p = lb.load_littlebit_model(root, fold=False)
+    model_p, cfg_p = lb.load_model(root, fold=False)
     assert cfg_p["littlebit"]["mode"] == "packed"
     assert float(mx.max(mx.abs(out_dense - model_p(ids)))) < 1e-3
 
@@ -265,7 +265,7 @@ def test_end_to_end_folded_and_packed(synthetic_checkpoint):
 @NEEDS_METAL
 def test_packed_head_quantization(synthetic_checkpoint):
     root, cfg, _, _ = synthetic_checkpoint
-    model, config = lb.load_littlebit_model(
+    model, config = lb.load_model(
         root, fold=False, head_bits=8, head_group_size=32
     )
     assert config["littlebit"]["head_bits"] == 8
@@ -336,5 +336,5 @@ def test_fused_qkv_mapping_roundtrip(fold: bool):
     reason="Real LittleBit checkpoint or Metal GPU not available",
 )
 def test_real_model_smoke():
-    model, config = lb.load_littlebit_model(REAL_MODEL_DIR, fold=False)
+    model, config = lb.load_model(REAL_MODEL_DIR, fold=False)
     assert config["littlebit"]["converted_layers"] > 0
