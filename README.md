@@ -32,26 +32,32 @@ pip install -e .
 Requires `mlx` and `mlx-lm` (tested with mlx 0.32.4 / mlx-lm 0.32.0), and
 `safetensors` (already pulled in by mlx-lm).
 
-## Quick start (patched mlx-lm)
+## Quick start
+
+LittleBit support is built into the MLX / mlx-lm frontends: either install the
+drop-in distributions from [`packages/`](packages/README.md) or use a source
+tree from [`integration/`](integration/README.md). With those, the ordinary
+mlx-lm API just works — no monkeypatching, `.pth` hook or environment variable:
 
 ```python
-import mlx_littlebit
-mlx_littlebit.patch()          # in-memory hooks for mlx.nn + mlx-lm
-
 from mlx_lm import load, generate
 
 model, tokenizer = load("path/to/littlebit-checkpoint")
 print(generate(model, tokenizer, prompt="Merhaba", max_tokens=64))
 ```
 
-`patch()` only mutates the live Python modules; nothing on disk is changed.
-`mlx_littlebit.load(...)` is a one‑line equivalent that patches and then calls
-`mlx_lm.load`.
+If you use the standalone `mlx_littlebit` package on top of stock `mlx_lm`,
+the same entry points are available through the package itself:
 
-For zero-boilerplate startup, set `MLX_LITTLEBIT_AUTO_PATCH=1` before importing
-`mlx_littlebit` (or call `mlx_littlebit.install_auto_patch()` once to register a
-`.pth` hook in `site-packages` so `MLX_LITTLEBIT_AUTO_PATCH=1` patches on
-interpreter startup).
+```python
+import mlx_littlebit
+
+model, config = mlx_littlebit.load_model("path/to/littlebit-checkpoint")
+model, tokenizer = mlx_littlebit.load("path/to/littlebit-checkpoint")
+```
+
+`mlx_littlebit.patch()` still exists for applications that must keep the stock
+`mlx_lm` modules, but it is no longer the recommended or primary path.
 
 ## Direct loading
 
@@ -64,16 +70,14 @@ print(config["littlebit"])      # eff_bit, split_dim, residual, converted_layers
 
 ## Use `nn.LittleBitLinear` directly
 
-After `mlx_littlebit.patch()` (or `mlx_littlebit.patch_mlx()`), both
-`nn.LittleBitLinear` and `nn.LittleBitPackedLinear` are available directly on
-`mlx.nn`:
+With the drop-in `mlx-littlebit` distribution (or the embedded MLX source
+tree), both layers are already exported from `mlx.nn`. With the standalone
+package they live at `mlx_littlebit.LittleBitLinear` / `LittleBitPackedLinear`
+(or become available on `mlx.nn` after the legacy `patch_mlx()`):
 
 ```python
 import mlx.core as mx
-import mlx.nn as nn
-import mlx_littlebit
-
-mlx_littlebit.patch_mlx()
+import mlx.nn as nn   # drop-in mlx-littlebit provides the exports
 
 layer = nn.LittleBitLinear(input_dims=4096, output_dims=4096, hidden_dims=160)
 layer.W_in = ...   # (hidden_dims, input_dims)  = diag(v1) V diag(v2)
@@ -155,7 +159,8 @@ python -m mlx_littlebit.perplexity models/qwen3-8b-littlebit --packed
 
 ## Convert to a plain dense MLX model
 
-If you want stock mlx-lm (no patch) to load the model, merge each folded layer
+If you want plain upstream mlx-lm (without LittleBit support) to load the
+model, merge each folded layer
 into a dense weight `W = W_out @ W_in`:
 
 ```bash
@@ -266,8 +271,9 @@ There are no `*_littlebit_*` variants of the standard mlx-lm entry points.
 `load`, `load_model`, `save`, `save_model`, `quantize_model` and
 `dequantize_model` inspect the checkpoint/models they are given and route to
 the LittleBit implementation only when it applies; otherwise the original
-mlx-lm code runs unchanged. After `mlx_littlebit.patch()` (or in the embedded
-mlx-lm build) the same holds for `mlx_lm.utils.*` and `mlx_lm.load/save`.
+mlx-lm code runs unchanged. With the drop-in packages or the embedded
+mlx-lm build the same holds for `mlx_lm.utils.*` and `mlx_lm.load/save`; the
+legacy `mlx_littlebit.patch()` provides the same dispatch for a stock mlx-lm.
 
 Quantization is a choice, so it takes mlx-lm's existing `mode` argument
 rather than inferring: `mode="littlebit"` selects this format, while
@@ -383,8 +389,8 @@ On a 16 GB M-series machine the 0.6B model is quantized in ~14 s. The SVD+sign
 initialization at 0.55 bpw is deliberately coarse, so the pre-QAT loss is high;
 QAT recovers quickly (measured on the demo corpus: loss 18.75 → 2.53 in 30
 steps at sequence length 128, ~1.1 s/step). Load the result with
-`mlx_littlebit.load_model(path)`, or plain `mlx_lm.load(path)` after
-`mlx_littlebit.patch()` / with the drop-in packages.
+`mlx_littlebit.load_model(path)`, or plain `mlx_lm.load(path)` with the
+drop-in packages (only a stock mlx-lm still needs the legacy `patch()`).
 
 Notes: with `residual=True` the bit rate is roughly twice the `eff_bit` budget
 (two factor pairs), and a `split_dim` derived from `eff_bit` is rounded to a
@@ -430,7 +436,7 @@ python tests/run_tests.py
 
 The suite includes an independent NumPy reimplementation of the reference
 packer/fold math, and an end‑to‑end test that writes a synthetic LittleBit
-Llama checkpoint, loads it through the patched `mlx_lm.utils.load_model`, and
+Llama checkpoint, loads it through the LittleBit-aware `mlx_lm.utils.load_model`, and
 compares logits against the mathematically equivalent dense model.
 
 ## License

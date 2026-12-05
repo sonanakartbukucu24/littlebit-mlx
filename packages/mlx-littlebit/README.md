@@ -17,7 +17,7 @@ nn.LittleBitLinear, nn.LittleBitPackedLinear, nn.FusedLittleBitPackedLinear
 
 The bundled `mlx.core` extension is the one from the environment where the
 wheel was built (here CPython 3.14 / macOS arm64). For other Python/ABI
-combinations, build MLX from the patched source tree instead (see the
+combinations, build MLX from the LittleBit-integrated source tree instead (see the
 repository's `integration/` directory).
 
 License: upstream MLX is MIT (Apple Inc.). The LittleBit layers/kernels are
