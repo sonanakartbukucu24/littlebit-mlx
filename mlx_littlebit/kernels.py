@@ -14,9 +14,8 @@ copy of the weights is ever materialised):
   ``v1*u2`` / ``u1`` on the intermediate/output) and the main+residual branch
   sum are fused into the two launches.
 
-The tiled-GEMM design follows the ``littlebit_mlx`` port
-(https://github.com/SamsungLabs/LittleBit, CC BY-NC 4.0), which in
-turn derives from Samsung Labs' LittleBit (CC BY-NC 4.0).
+The tiled-GEMM design follows Samsung Labs' LittleBit (CC BY-NC 4.0), via an
+earlier independent MLX port of the same factorization.
 """
 
 import os

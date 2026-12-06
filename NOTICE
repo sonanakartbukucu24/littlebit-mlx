@@ -9,11 +9,8 @@ sub-1-bit quantization method:
 LittleBit and derived works are licensed under CC BY-NC 4.0 (non-commercial).
 
 The tiled `simdgroup_matrix` GEMM design and the SIMD-group GEMV structure in
-`mlx_littlebit/kernels.py` are adapted from the `littlebit_mlx` MLX port:
-
-    https://github.com/SamsungLabs/LittleBit
-
-which is itself derived from Samsung Labs' LittleBit and distributed under
-CC BY-NC 4.0. That adapted kernel code remains subject to CC BY-NC 4.0;
+`mlx_littlebit/kernels.py` are reimplemented for MLX from the LittleBit
+factorization described by Samsung Labs (linked above). The LittleBit layer
+algebra and these kernel adaptations are distributed under CC BY-NC 4.0;
 check the upstream terms before redistributing this package or weights
 derived from it.

@@ -21,7 +21,8 @@ mkdir -p "$OUT" "$BUILD/mlx-littlebit" "$BUILD/mlx-littlebit-lm"
 rsync -a --exclude '__pycache__' "$MLX_SRC/python/mlx/" "$BUILD/mlx-littlebit/mlx/"
 cp "$HERE/mlx-littlebit/pyproject.toml" "$HERE/mlx-littlebit/setup.py" \
    "$HERE/mlx-littlebit/README.md" "$BUILD/mlx-littlebit/"
-cp "$MLX_SRC/LICENSE" "$MLX_SRC/NOTICE-littlebit.md" "$BUILD/mlx-littlebit/"
+cp "$MLX_SRC/LICENSE" "$MLX_SRC/NOTICE-littlebit.md" \
+   "$ROOT/LICENSE-CC-BY-NC-4.0" "$BUILD/mlx-littlebit/"
 
 # Reuse the compiled binding from the *currently installed* mlx (same ABI).
 CORE_DIR="$(python - <<'PY'
@@ -40,7 +41,8 @@ python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$OUT" "$BUILD/ml
 # --- mlx-littlebit-lm ------------------------------------------------------
 rsync -a --exclude '__pycache__' "$MLX_LM_SRC/mlx_lm/" "$BUILD/mlx-littlebit-lm/mlx_lm/"
 cp "$HERE/mlx-littlebit-lm/pyproject.toml" "$HERE/mlx-littlebit-lm/README.md" "$BUILD/mlx-littlebit-lm/"
-cp "$MLX_LM_SRC/LICENSE" "$MLX_LM_SRC/NOTICE-littlebit.md" "$BUILD/mlx-littlebit-lm/"
+cp "$MLX_LM_SRC/LICENSE" "$MLX_LM_SRC/NOTICE-littlebit.md" \
+   "$ROOT/LICENSE-CC-BY-NC-4.0" "$BUILD/mlx-littlebit-lm/"
 if [ ! -f "$BUILD/mlx-littlebit-lm/mlx_lm/_version.py" ]; then
   printf '__version__ = "0.32.0"\n' > "$BUILD/mlx-littlebit-lm/mlx_lm/_version.py"
 fi

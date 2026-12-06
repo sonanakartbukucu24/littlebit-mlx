@@ -1,9 +1,9 @@
 diff --git a/NOTICE-littlebit.md b/NOTICE-littlebit.md
 new file mode 100644
-index 0000000..6308d9a
+index 0000000..0d6b3ef
 --- /dev/null
 +++ b/NOTICE-littlebit.md
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,16 @@
 +# LittleBit integration notice
 +
 +This tree contains a Python-level LittleBit sub-1-bit quantization integration:
@@ -15,10 +15,9 @@ index 0000000..6308d9a
 +LittleBit inference math (https://github.com/SamsungLabs/LittleBit).
 +
 +The tiled `simdgroup_matrix` GEMM and the SIMD-group GEMV in `kernels.py` are
-+adapted from the `littlebit_mlx` port
-+(https://github.com/SamsungLabs/LittleBit), which is derived from
-+Samsung Labs' LittleBit and distributed under **CC BY-NC 4.0**. That adapted
-+kernel code remains subject to CC BY-NC 4.0. Upstream MLX itself is MIT
++reimplemented for MLX from the LittleBit factorization described by Samsung
++Labs (linked above). The LittleBit layer algebra and these kernel adaptations
++are distributed under **CC BY-NC 4.0**. Upstream MLX itself is MIT
 +(Apple Inc.); this notice must be retained alongside the LittleBit files.
 +Check the upstream terms before redistributing this tree or LittleBit weights.
 diff --git a/python/mlx/nn/layers/__init__.py b/python/mlx/nn/layers/__init__.py
@@ -336,10 +335,10 @@ index 0000000..344c2c2
 +__all__ = ["pack_binary", "unpack_binary", "as_uint32"]
 diff --git a/python/mlx/nn/layers/littlebit_impl/kernels.py b/python/mlx/nn/layers/littlebit_impl/kernels.py
 new file mode 100644
-index 0000000..2858ceb
+index 0000000..ebfd7ff
 --- /dev/null
 +++ b/python/mlx/nn/layers/littlebit_impl/kernels.py
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,577 @@
 +"""Metal kernels for LittleBit binary matmuls.
 +
 +Two execution paths, both reading the 1-bit packed factors directly (no dense
@@ -356,9 +355,8 @@ index 0000000..2858ceb
 +  ``v1*u2`` / ``u1`` on the intermediate/output) and the main+residual branch
 +  sum are fused into the two launches.
 +
-+The tiled-GEMM design follows the ``littlebit_mlx`` port
-+(https://github.com/SamsungLabs/LittleBit, CC BY-NC 4.0), which in
-+turn derives from Samsung Labs' LittleBit (CC BY-NC 4.0).
++The tiled-GEMM design follows Samsung Labs' LittleBit (CC BY-NC 4.0), via an
++earlier independent MLX port of the same factorization.
 +"""
 +
 +import os

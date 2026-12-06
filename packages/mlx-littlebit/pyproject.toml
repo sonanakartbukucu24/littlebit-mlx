@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,9 +7,9 @@ name = "mlx-littlebit"
 version = "0.32.4.post2"
 description = "MLX frontend with LittleBit sub-1-bit quantization layers"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = "MIT AND CC-BY-NC-4.0"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-CC-BY-NC-4.0", "NOTICE-littlebit.md"]
 dependencies = [
     "mlx-metal==0.32.4; platform_system == 'Darwin'",
 ]

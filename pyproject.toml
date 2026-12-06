@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,11 +7,12 @@ name = "mlx-littlebit"
 version = "0.6.0"
 description = "Run Samsung Labs LittleBit sub-1-bit quantized models with MLX / mlx-lm"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "MIT AND CC-BY-NC-4.0" }
+requires-python = ">=3.11"
+license = "MIT AND CC-BY-NC-4.0"
+license-files = ["LICENSE", "LICENSE-CC-BY-NC-4.0", "NOTICE"]
 dependencies = [
-    "mlx>=0.20",
-    "mlx-lm>=0.20",
+    "mlx>=0.32.4,<0.33",
+    "mlx-lm>=0.32.0,<0.33",
 ]
 
 [project.optional-dependencies]
