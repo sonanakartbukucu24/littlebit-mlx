@@ -188,6 +188,13 @@ def test_checkpoint_quantization_wins_over_head_bits(tmp_path: Path):
 def test_quantize_model_requires_explicit_littlebit():
     with pytest.raises(ValueError, match="mode='littlebit'"):
         lb.quantize_model(_tiny_llama())
+    # Rejected even when the LittleBit mode is explicit.
+    with pytest.raises(ValueError, match="quant_predicate"):
+        lb.quantize_model(
+            _tiny_llama(),
+            mode="littlebit",
+            quant_predicate=lambda path, module: False,
+        )
     # An explicit LittleBit selector without a mode still works.
     model, info = lb.quantize_model(_tiny_llama(), split_dim=8)
     assert info["converted_layers"] == 14
@@ -272,8 +279,9 @@ def test_tiled_kernel_validates_block_size():
 
     x = mx.zeros((2, 64))
     w = mx.zeros((1, 8, 2), dtype=mx.uint32)
-    for bk in (0, 16, 48):
-        with pytest.raises(ValueError, match="multiple of 32"):
+    # BK must divide 32 (word shifts) and be a multiple of 8 (unroll/vector).
+    for bk in (0, -8, 24, 48, 64, 96):
+        with pytest.raises(ValueError, match="divide 32"):
             binary_matmul_tiled(x, w, 64, bk=bk)
 
 

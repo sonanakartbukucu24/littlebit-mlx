@@ -248,6 +248,13 @@ def quantize_model(
     Both paths return ``(model, config)`` so call sites do not branch.
     """
     littlebit = is_littlebit_mode(mode)
+    if littlebit and quant_predicate is not None:
+        # quant_predicate belongs to mlx-lm's affine/fp quantizer; rejecting it
+        # up front also covers the explicit mode="littlebit" path.
+        raise ValueError(
+            "quant_predicate is only used by mlx-lm's quantizer; it cannot be "
+            "combined with mode='littlebit'"
+        )
 
     if not littlebit and (config is not None or bits is not None):
         return _upstream("quantize_model")(
@@ -268,11 +275,6 @@ def quantize_model(
                 "choose a quantization format: pass mode='littlebit' (and "
                 "optionally eff_bit/split_dim/residual), or mlx-lm's "
                 "config/group_size/bits arguments for the stock quantizer"
-            )
-        if quant_predicate is not None:
-            raise ValueError(
-                "quant_predicate is only used by mlx-lm's quantizer; pass "
-                "config/group_size/bits (and a non-littlebit mode) for it"
             )
 
     if isinstance(config, dict):

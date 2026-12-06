@@ -534,10 +534,14 @@ def binary_matmul_tiled(
     M, K = x.shape[-2:]
     if K != k:
         raise ValueError(f"x has {K} columns, packed weight expects {k}")
-    if bk < 32 or bk % 32 != 0:
-        # The kernel unpacks whole 32-value words; a partial block would read
-        # past its tile.
-        raise ValueError(f"bk must be a positive multiple of 32, got {bk}")
+    if bk <= 0 or 32 % bk != 0 or bk % 8 != 0:
+        # A packed word spans 32/BK steps and the kernel shifts by
+        # ``boff + c`` with c < BK, so BK must divide 32. The unrolled
+        # ``kk += 8`` loop and vector loads additionally require a multiple
+        # of 8. That leaves 8, 16 or 32.
+        raise ValueError(
+            f"bk must divide 32 and be a multiple of 8 (8, 16 or 32), got {bk}"
+        )
     G, N, KW = w_packed.shape
     if KW != (K + 31) // 32 or (not shared and x.shape[0] != G):
         raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")

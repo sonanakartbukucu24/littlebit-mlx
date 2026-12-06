@@ -126,10 +126,10 @@ index 0000000..e7dac61
 +]
 diff --git a/mlx_lm/littlebit/api.py b/mlx_lm/littlebit/api.py
 new file mode 100644
-index 0000000..f48c6a7
+index 0000000..baa2987
 --- /dev/null
 +++ b/mlx_lm/littlebit/api.py
-@@ -0,0 +1,350 @@
+@@ -0,0 +1,352 @@
 +"""Drop-in entry points that dispatch on the model/checkpoint contents.
 +
 +The rest of the package implements LittleBit-specific machinery.  This module
@@ -380,6 +380,13 @@ index 0000000..f48c6a7
 +    Both paths return ``(model, config)`` so call sites do not branch.
 +    """
 +    littlebit = is_littlebit_mode(mode)
++    if littlebit and quant_predicate is not None:
++        # quant_predicate belongs to mlx-lm's affine/fp quantizer; rejecting it
++        # up front also covers the explicit mode="littlebit" path.
++        raise ValueError(
++            "quant_predicate is only used by mlx-lm's quantizer; it cannot be "
++            "combined with mode='littlebit'"
++        )
 +
 +    if not littlebit and (config is not None or bits is not None):
 +        return _upstream("quantize_model")(
@@ -400,11 +407,6 @@ index 0000000..f48c6a7
 +                "choose a quantization format: pass mode='littlebit' (and "
 +                "optionally eff_bit/split_dim/residual), or mlx-lm's "
 +                "config/group_size/bits arguments for the stock quantizer"
-+            )
-+        if quant_predicate is not None:
-+            raise ValueError(
-+                "quant_predicate is only used by mlx-lm's quantizer; pass "
-+                "config/group_size/bits (and a non-littlebit mode) for it"
 +            )
 +
 +    if isinstance(config, dict):
@@ -790,10 +792,10 @@ index 0000000..7b5271c
 +    main()
 diff --git a/mlx_lm/littlebit/kernels.py b/mlx_lm/littlebit/kernels.py
 new file mode 100644
-index 0000000..2ff24fe
+index 0000000..2858ceb
 --- /dev/null
 +++ b/mlx_lm/littlebit/kernels.py
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,578 @@
 +"""Metal kernels for LittleBit binary matmuls.
 +
 +Two execution paths, both reading the 1-bit packed factors directly (no dense
@@ -1330,10 +1332,14 @@ index 0000000..2ff24fe
 +    M, K = x.shape[-2:]
 +    if K != k:
 +        raise ValueError(f"x has {K} columns, packed weight expects {k}")
-+    if bk < 32 or bk % 32 != 0:
-+        # The kernel unpacks whole 32-value words; a partial block would read
-+        # past its tile.
-+        raise ValueError(f"bk must be a positive multiple of 32, got {bk}")
++    if bk <= 0 or 32 % bk != 0 or bk % 8 != 0:
++        # A packed word spans 32/BK steps and the kernel shifts by
++        # ``boff + c`` with c < BK, so BK must divide 32. The unrolled
++        # ``kk += 8`` loop and vector loads additionally require a multiple
++        # of 8. That leaves 8, 16 or 32.
++        raise ValueError(
++            f"bk must divide 32 and be a multiple of 8 (8, 16 or 32), got {bk}"
++        )
 +    G, N, KW = w_packed.shape
 +    if KW != (K + 31) // 32 or (not shared and x.shape[0] != G):
 +        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
@@ -4335,10 +4341,10 @@ index 0000000..a95333a
 +    assert config["littlebit"]["converted_layers"] > 0
 diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
 new file mode 100644
-index 0000000..42c2160
+index 0000000..4ae3c23
 --- /dev/null
 +++ b/tests/test_littlebit_training.py
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,614 @@
 +"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 +
 +import dataclasses
@@ -4529,6 +4535,13 @@ index 0000000..42c2160
 +def test_quantize_model_requires_explicit_littlebit():
 +    with pytest.raises(ValueError, match="mode='littlebit'"):
 +        lb.quantize_model(_tiny_llama())
++    # Rejected even when the LittleBit mode is explicit.
++    with pytest.raises(ValueError, match="quant_predicate"):
++        lb.quantize_model(
++            _tiny_llama(),
++            mode="littlebit",
++            quant_predicate=lambda path, module: False,
++        )
 +    # An explicit LittleBit selector without a mode still works.
 +    model, info = lb.quantize_model(_tiny_llama(), split_dim=8)
 +    assert info["converted_layers"] == 14
@@ -4613,8 +4626,9 @@ index 0000000..42c2160
 +
 +    x = mx.zeros((2, 64))
 +    w = mx.zeros((1, 8, 2), dtype=mx.uint32)
-+    for bk in (0, 16, 48):
-+        with pytest.raises(ValueError, match="multiple of 32"):
++    # BK must divide 32 (word shifts) and be a multiple of 8 (unroll/vector).
++    for bk in (0, -8, 24, 48, 64, 96):
++        with pytest.raises(ValueError, match="divide 32"):
 +            binary_matmul_tiled(x, w, 64, bk=bk)
 +
 +
