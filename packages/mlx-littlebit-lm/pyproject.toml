@@ -5,14 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mlx-littlebit-lm"
 version = "0.32.0.post2"
-description = "mlx-lm with first-class LittleBit checkpoint support"
+description = "mlx-lm with first-class LittleBit checkpoint support (drop-in `mlx_lm` import)"
 readme = "README.md"
 requires-python = ">=3.11"
+keywords = ["mlx", "mlx-lm", "littlebit", "quantization", "apple-silicon", "llm"]
+classifiers = [
+    "Programming Language :: Python :: 3 :: Only",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 license = "MIT AND CC-BY-NC-4.0"
 license-files = ["LICENSE", "LICENSE-CC-BY-NC-4.0", "NOTICE-littlebit.md"]
 dependencies = [
-    "mlx-littlebit>=0.32.4",
-    "mlx-metal==0.32.4; platform_system == 'Darwin'",
+    "mlx>=0.32.4,<0.33",
     "numpy",
     "transformers>=5.7.0",
     "sentencepiece",
@@ -20,6 +25,11 @@ dependencies = [
     "pyyaml",
     "jinja2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Om1f/mlx-littlebit"
+Repository = "https://github.com/Om1f/mlx-littlebit"
+Issues = "https://github.com/Om1f/mlx-littlebit/issues"
 
 [project.scripts]
 mlx_lm = "mlx_lm.cli:main"

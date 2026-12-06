@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mlx-littlebit"
+name = "mlx-littlebit-mlx"
 version = "0.32.4.post2"
-description = "MLX frontend with LittleBit sub-1-bit quantization layers"
+description = "MLX frontend with LittleBit sub-1-bit quantization layers (drop-in `mlx` import)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT AND CC-BY-NC-4.0"

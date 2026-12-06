@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build the two drop-in distributions:
-#   mlx-littlebit      -> provides the `mlx` import (Python + local core.so)
-#   mlx-littlebit-lm   -> provides the `mlx_lm` import
+# Build the optional drop-in distributions:
+#   mlx-littlebit-mlx  -> provides the `mlx` import (Python + local core.so)
+#   mlx-littlebit-lm   -> provides the `mlx_lm` import (pure Python)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,5 +52,7 @@ python -m pip wheel --no-deps --no-build-isolation --wheel-dir "$OUT" "$BUILD/ml
 echo
 ls -lh "$OUT"
 echo
-echo "Install (after: pip uninstall -y mlx mlx-lm; mlx-metal is pulled in as a dependency):"
-echo "  pip install $OUT/mlx_littlebit-*.whl $OUT/mlx_littlebit_lm-*.whl"
+echo "Install the mlx_lm drop-in (keeps upstream mlx):"
+echo "  pip uninstall -y mlx-lm && pip install $OUT/mlx_littlebit_lm-*.whl"
+echo "Install the optional mlx frontend (replaces upstream mlx):"
+echo "  pip install $OUT/mlx_littlebit_mlx-*.whl"

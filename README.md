@@ -52,10 +52,16 @@ declared dependencies), and `safetensors` (already pulled in by mlx-lm).
 
 ## Quick start
 
-LittleBit support is built into the MLX / mlx-lm frontends: either install the
-drop-in distributions from [`packages/`](packages/README.md) or use a source
-tree from [`integration/`](integration/README.md). With those, the ordinary
-mlx-lm API just works — no monkeypatching, `.pth` hook or environment variable:
+LittleBit support is built into the MLX / mlx-lm frontends: install the
+[`mlx-littlebit-lm`](https://pypi.org/project/mlx-littlebit-lm/) drop-in (or
+build the distributions under [`packages/`](packages/README.md), or use a
+source tree from [`integration/`](integration/README.md)). With those, the
+ordinary mlx-lm API just works — no monkeypatching, `.pth` hook or environment
+variable:
+
+```bash
+pip uninstall -y mlx-lm && pip install mlx-littlebit-lm
+```
 
 ```python
 from mlx_lm import load, generate
@@ -279,27 +285,29 @@ and the option precedence (`fold`, `head_bits` via config or env).
 
 ### Drop-in packages
 
-`packages/` builds two installable distributions that replace the upstream
-frontends while keeping the same imports:
-
-| Distribution | Import | Replaces |
-|---|---|---|
-| `mlx-littlebit` | `mlx` | the `mlx` Python frontend + `core.so` |
-| `mlx-littlebit-lm` | `mlx_lm` | `mlx-lm` and all its CLIs |
-
-The compiled runtime (`libmlx.dylib`, `mlx.metallib`) stays in `mlx-metal`,
-which `mlx-littlebit` depends on. Build and install:
+[`mlx-littlebit-lm`](https://pypi.org/project/mlx-littlebit-lm/) replaces the
+`mlx_lm` package on top of the **stock** `mlx` / `mlx-metal`, so
+`mlx_lm.load` / `mlx_lm.generate` and every CLI understand LittleBit
+checkpoints natively:
 
 ```bash
-./packages/build_wheels.sh
-pip uninstall -y mlx mlx-lm                 # keep mlx-metal
-pip install packages/dist/mlx_littlebit-*.whl packages/dist/mlx_littlebit_lm-*.whl
+pip uninstall -y mlx-lm       # keep upstream mlx / mlx-metal
+pip install mlx-littlebit-lm
 ```
 
-After that `import mlx`, `import mlx_lm` and `mlx_lm.generate` behave as
-before, with `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear` and native
-LittleBit checkpoint loading. See [`packages/README.md`](packages/README.md)
-for caveats (distribution names vs import names, ABI-specific `core.so`).
+The optional `mlx-littlebit-mlx` distribution additionally replaces the `mlx`
+frontend and exports `mlx.nn.LittleBitLinear` / `LittleBitPackedLinear`. It
+bundles the `mlx.core` extension of the machine it was built on, so build it
+locally with `./packages/build_wheels.sh` rather than installing from PyPI:
+
+| Distribution | Import | Replaces | Install |
+|---|---|---|---|
+| `mlx-littlebit` | `mlx_littlebit` | — | `pip install mlx-littlebit` |
+| `mlx-littlebit-lm` | `mlx_lm` | `mlx-lm` and all its CLIs | `pip install mlx-littlebit-lm` |
+| `mlx-littlebit-mlx` | `mlx` | the `mlx` frontend + `core.so` | build from `packages/` |
+
+See [`packages/README.md`](packages/README.md) for build steps and caveats
+(distribution names vs import names, ABI-specific `core.so`).
 
 ## Quantization, QAT and LoRA
 
