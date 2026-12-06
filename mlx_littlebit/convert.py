@@ -49,6 +49,64 @@ def _quant_prefixes(weights: dict):
     return sorted(prefixes)
 
 
+def _dequantize_group_quantized(weights: dict, config: dict, dtype) -> None:
+    """Expand any group-quantized dense tensors (e.g. an 8-bit head).
+
+    A checkpoint produced by ``save_model`` after ``load(..., head_bits=8)``
+    contains packed ``embed_tokens.weight``/``lm_head.weight`` plus
+    ``scales``/``biases`` and a ``config["quantization"]`` block. A dense
+    conversion must dequantize those, otherwise the output checkpoint has the
+    quantized layout while its config claims nothing is quantized.
+    """
+    quantization = config.get("quantization")
+    if not isinstance(quantization, dict):
+        return
+    prefixes = {
+        key[: -len(".scales")]
+        for key in weights
+        if key.endswith(".scales")
+    }
+    for prefix in sorted(prefixes):
+        weight = weights.get(f"{prefix}.weight")
+        scales = weights.get(f"{prefix}.scales")
+        if weight is None or scales is None:
+            continue
+        if weight.dtype not in (mx.int32, mx.uint32):
+            continue  # already dense
+
+        entry = quantization.get(prefix)
+        params = {
+            key: quantization[key]
+            for key in ("group_size", "bits", "mode")
+            if key in quantization
+        }
+        if isinstance(entry, dict):
+            params.update(entry)
+        group_size = params.get("group_size")
+        bits = params.get("bits")
+        mode = params.get("mode", "affine")
+        if group_size is None:
+            raise ValueError(
+                f"{prefix}: config['quantization'] has no group_size; "
+                "cannot dequantize this layer"
+            )
+        if bits is None:
+            orig_cols = scales.shape[-1] * group_size
+            bits = max(1, round(weight.shape[-1] * 32 / orig_cols))
+
+        dense = mx.dequantize(
+            weight,
+            scales,
+            weights.get(f"{prefix}.biases"),
+            group_size=group_size,
+            bits=bits,
+            mode=mode,
+        )
+        weights[f"{prefix}.weight"] = dense.astype(dtype)
+        weights.pop(f"{prefix}.scales", None)
+        weights.pop(f"{prefix}.biases", None)
+
+
 def convert_to_dense(
     src,
     dst,
@@ -103,6 +161,9 @@ def convert_to_dense(
 
         del factors, W_in, W_out
         gc.collect()
+
+    # Expand a group-quantized head (head_bits) so the output is truly dense.
+    _dequantize_group_quantized(weights, config, dtype)
 
     # Memory optimization for large-vocab models (e.g. Qwen3-8B ~152k vocab):
     # drop redundant lm_head.weight when tying word embeddings.

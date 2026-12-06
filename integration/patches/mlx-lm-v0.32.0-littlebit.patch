@@ -606,10 +606,10 @@ index 0000000..344c2c2
 +__all__ = ["pack_binary", "unpack_binary", "as_uint32"]
 diff --git a/mlx_lm/littlebit/convert.py b/mlx_lm/littlebit/convert.py
 new file mode 100644
-index 0000000..7b5271c
+index 0000000..c284d05
 --- /dev/null
 +++ b/mlx_lm/littlebit/convert.py
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,241 @@
 +"""Convert a LittleBit checkpoint into a plain dense MLX checkpoint.
 +
 +This is the universal-compatibility path: each folded LittleBit layer is merged
@@ -659,6 +659,64 @@ index 0000000..7b5271c
 +        elif key.endswith(".U") and f"{key[:-2]}.V" in weights:
 +            prefixes.add(key[: -len(".U")])
 +    return sorted(prefixes)
++
++
++def _dequantize_group_quantized(weights: dict, config: dict, dtype) -> None:
++    """Expand any group-quantized dense tensors (e.g. an 8-bit head).
++
++    A checkpoint produced by ``save_model`` after ``load(..., head_bits=8)``
++    contains packed ``embed_tokens.weight``/``lm_head.weight`` plus
++    ``scales``/``biases`` and a ``config["quantization"]`` block. A dense
++    conversion must dequantize those, otherwise the output checkpoint has the
++    quantized layout while its config claims nothing is quantized.
++    """
++    quantization = config.get("quantization")
++    if not isinstance(quantization, dict):
++        return
++    prefixes = {
++        key[: -len(".scales")]
++        for key in weights
++        if key.endswith(".scales")
++    }
++    for prefix in sorted(prefixes):
++        weight = weights.get(f"{prefix}.weight")
++        scales = weights.get(f"{prefix}.scales")
++        if weight is None or scales is None:
++            continue
++        if weight.dtype not in (mx.int32, mx.uint32):
++            continue  # already dense
++
++        entry = quantization.get(prefix)
++        params = {
++            key: quantization[key]
++            for key in ("group_size", "bits", "mode")
++            if key in quantization
++        }
++        if isinstance(entry, dict):
++            params.update(entry)
++        group_size = params.get("group_size")
++        bits = params.get("bits")
++        mode = params.get("mode", "affine")
++        if group_size is None:
++            raise ValueError(
++                f"{prefix}: config['quantization'] has no group_size; "
++                "cannot dequantize this layer"
++            )
++        if bits is None:
++            orig_cols = scales.shape[-1] * group_size
++            bits = max(1, round(weight.shape[-1] * 32 / orig_cols))
++
++        dense = mx.dequantize(
++            weight,
++            scales,
++            weights.get(f"{prefix}.biases"),
++            group_size=group_size,
++            bits=bits,
++            mode=mode,
++        )
++        weights[f"{prefix}.weight"] = dense.astype(dtype)
++        weights.pop(f"{prefix}.scales", None)
++        weights.pop(f"{prefix}.biases", None)
 +
 +
 +def convert_to_dense(
@@ -715,6 +773,9 @@ index 0000000..7b5271c
 +
 +        del factors, W_in, W_out
 +        gc.collect()
++
++    # Expand a group-quantized head (head_bits) so the output is truly dense.
++    _dequantize_group_quantized(weights, config, dtype)
 +
 +    # Memory optimization for large-vocab models (e.g. Qwen3-8B ~152k vocab):
 +    # drop redundant lm_head.weight when tying word embeddings.
@@ -4341,10 +4402,10 @@ index 0000000..a95333a
 +    assert config["littlebit"]["converted_layers"] > 0
 diff --git a/tests/test_littlebit_training.py b/tests/test_littlebit_training.py
 new file mode 100644
-index 0000000..4ae3c23
+index 0000000..eeb3bb3
 --- /dev/null
 +++ b/tests/test_littlebit_training.py
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,638 @@
 +"""Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 +
 +import dataclasses
@@ -4619,6 +4680,30 @@ index 0000000..4ae3c23
 +    assert config["quantization"]["bits"] == 8
 +    reloaded, _ = lb.load_model(out)
 +    assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
++
++
++def test_convert_to_dense_expands_quantized_head(tmp_path: Path):
++    from mlx_lm.littlebit.convert import convert_to_dense
++
++    model = _tiny_llama()
++    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
++    d1 = tmp_path / "a"
++    lb.save_model(d1, model)
++    with_head, _ = lb.load_model(d1, head_bits=8)
++    d2 = tmp_path / "b"
++    lb.save_model(d2, with_head)
++
++    dense = tmp_path / "dense"
++    convert_to_dense(d2, dense, dtype=mx.float32, tie_embeddings=False)
++    config = json.loads((dense / "config.json").read_text())
++    assert "quantization" not in config
++    weights = mx.load(str(dense / "model.safetensors"))
++    assert not any(k.endswith((".scales", ".biases")) for k in weights)
++
++    import mlx_lm.utils as utils
++
++    loaded, _ = utils.load_model(dense)
++    assert loaded(mx.array([[1, 2, 3]])).shape == (1, 3, 128)
 +
 +
 +def test_tiled_kernel_validates_block_size():

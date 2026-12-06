@@ -5,13 +5,15 @@ Usage: python scripts/run_real_model.py [model_dir] [max_tokens]
 
 import sys
 import time
+from pathlib import Path
 
 import mlx.core as mx
 
-sys.path.insert(0, ".")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import mlx_littlebit as lb
 
-MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else "models/qwen3-8b-littlebit"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+MODEL_DIR = sys.argv[1] if len(sys.argv) > 1 else str(_REPO_ROOT / "models/qwen3-8b-littlebit")
 MAX_TOKENS = int(sys.argv[2]) if len(sys.argv) > 2 else 16
 
 

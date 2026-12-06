@@ -274,6 +274,30 @@ def test_save_pipeline_preserves_quantization_config(tmp_path: Path):
     assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
 
 
+def test_convert_to_dense_expands_quantized_head(tmp_path: Path):
+    from mlx_littlebit.convert import convert_to_dense
+
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    d1 = tmp_path / "a"
+    lb.save_model(d1, model)
+    with_head, _ = lb.load_model(d1, head_bits=8)
+    d2 = tmp_path / "b"
+    lb.save_model(d2, with_head)
+
+    dense = tmp_path / "dense"
+    convert_to_dense(d2, dense, dtype=mx.float32, tie_embeddings=False)
+    config = json.loads((dense / "config.json").read_text())
+    assert "quantization" not in config
+    weights = mx.load(str(dense / "model.safetensors"))
+    assert not any(k.endswith((".scales", ".biases")) for k in weights)
+
+    import mlx_lm.utils as utils
+
+    loaded, _ = utils.load_model(dense)
+    assert loaded(mx.array([[1, 2, 3]])).shape == (1, 3, 128)
+
+
 def test_tiled_kernel_validates_block_size():
     from mlx_littlebit.kernels import binary_matmul_tiled
 
