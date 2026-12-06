@@ -298,6 +298,28 @@ def test_convert_to_dense_expands_quantized_head(tmp_path: Path):
     assert loaded(mx.array([[1, 2, 3]])).shape == (1, 3, 128)
 
 
+def test_convert_to_dense_streams_shards(tmp_path: Path):
+    from mlx_littlebit.convert import convert_to_dense
+
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    src = tmp_path / "lb"
+    lb.save_model(src, model)
+
+    out = tmp_path / "sharded"
+    convert_to_dense(src, out, dtype=mx.float32, max_shard_bytes=1024)
+    shards = sorted(out.glob("model-*-of-*.safetensors"))
+    assert len(shards) > 1
+    index = json.loads((out / "model.safetensors.index.json").read_text())
+    assert set(index["weight_map"].values()) == {p.name for p in shards}
+    assert not (out / "model.safetensors").exists()
+
+    import mlx_lm.utils as utils
+
+    loaded, _ = utils.load_model(out)
+    assert loaded(mx.array([[1, 2, 3]])).shape == (1, 3, 128)
+
+
 def test_tiled_kernel_validates_block_size():
     from mlx_littlebit.kernels import binary_matmul_tiled
 

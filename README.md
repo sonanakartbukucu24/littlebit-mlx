@@ -172,6 +172,14 @@ savings. The runtime loader keeps them. `--dtype float32|float16|bfloat16`
 controls the output dtype (default `bfloat16`), and `--tie-embeddings` drops
 redundant `lm_head.weight` when `model.embed_tokens.weight` is present.
 
+The conversion is **streaming**: each source tensor is read directly from its
+safetensors shard, folded, and appended to an output shard that is flushed to
+disk, so peak memory is roughly one folded layer plus `--max-shard-bytes`
+(default 2 GiB) instead of the whole dense model. The artifact itself is still
+the full dense size — ~16 GB for an 8B model — so on a 16 GB machine prefer
+packed (~3 GB) or `fold=True` (~10 GB); dense conversion is for compatibility
+with stock mlx-lm on larger machines.
+
 ## Verified on a real checkpoint
 
 Tested end-to-end on [`LittleBitLLM/littlebit-qwen3-8b-0.55bpw`](https://huggingface.co/LittleBitLLM/littlebit-qwen3-8b-0.55bpw)
