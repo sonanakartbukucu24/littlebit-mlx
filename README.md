@@ -1,6 +1,7 @@
 # mlx-littlebit
 
 [![CI](https://github.com/Om1f/mlx-littlebit/actions/workflows/ci.yml/badge.svg)](https://github.com/Om1f/mlx-littlebit/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mlx-littlebit.svg)](https://pypi.org/project/mlx-littlebit/)
 [![License: MIT + CC BY-NC 4.0](https://img.shields.io/badge/license-MIT%20%2B%20CC--BY--NC%204.0-blue)](NOTICE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
 [![MLX 0.32.4](https://img.shields.io/badge/MLX-0.32.4-orange)](https://github.com/ml-explore/mlx)
@@ -35,12 +36,19 @@ This package adds that layer type to the MLX Python stack and teaches
 ## Install
 
 ```bash
-cd mlx-littlebit
-pip install -e .
+pip install mlx-littlebit
 ```
 
-Requires `mlx` and `mlx-lm` (tested with mlx 0.32.4 / mlx-lm 0.32.0), and
-`safetensors` (already pulled in by mlx-lm).
+For development from a source checkout:
+
+```bash
+git clone https://github.com/Om1f/mlx-littlebit
+cd mlx-littlebit
+pip install -e ".[test]"
+```
+
+Requires `mlx` and `mlx-lm` (tested with mlx 0.32.4 / mlx-lm 0.32.0; both are
+declared dependencies), and `safetensors` (already pulled in by mlx-lm).
 
 ## Quick start
 
