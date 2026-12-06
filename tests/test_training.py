@@ -1,6 +1,9 @@
 """Tests for the training / QAT / LoRA additions (mlx_littlebit.training)."""
 
+import dataclasses
+import json
 import math
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -163,6 +166,124 @@ def test_load_weights_accepts_any_safetensors_name(tmp_path: Path):
         str(tmp_path / "weights-00001.safetensors"), {"a": mx.zeros((2,))}
     )
     assert set(_load_weights(tmp_path)) == {"a"}
+
+
+def test_checkpoint_quantization_wins_over_head_bits(tmp_path: Path):
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    d1 = tmp_path / "a"
+    lb.save_model(d1, model)
+    with_head, _ = lb.load_model(d1, head_bits=8)
+    d2 = tmp_path / "b"
+    lb.save_model(d2, with_head)
+
+    # The checkpoint already stores 8-bit head tensors; head_bits=4 must not
+    # try to quantize them again (that used to fail under strict=True).
+    reloaded, config = lb.load_model(d2, head_bits=4)
+    assert config["quantization"]["bits"] == 8
+    assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
+    assert reloaded.lm_head.bits == 8
+
+
+def test_quantize_model_requires_explicit_littlebit():
+    with pytest.raises(ValueError, match="mode='littlebit'"):
+        lb.quantize_model(_tiny_llama())
+    # An explicit LittleBit selector without a mode still works.
+    model, info = lb.quantize_model(_tiny_llama(), split_dim=8)
+    assert info["converted_layers"] == 14
+
+
+def test_eff_bit_total_includes_residual():
+    model = _tiny_llama()
+    _, config = lb.quantize_model(
+        model, mode="littlebit", split_dim=16, residual=True, dtype=mx.float32
+    )
+    assert config["eff_bit_total"] == pytest.approx(2 * config["eff_bit"])
+
+    out = Path(tempfile.mkdtemp()) / "lb"
+    lb.save_model(out, model)
+    saved = json.loads((out / "littlebit_config.json").read_text())
+    assert saved["eff_bit_total"] == pytest.approx(2 * saved["eff_bit"])
+
+
+def test_folded_fused_partial_bias_is_kept():
+    from mlx_littlebit.binary import pack_binary
+    from mlx_littlebit.loading import prepare_littlebit_model
+
+    in_dims, split, sub_out = 16, 4, 4
+    weights = {}
+    for sp in ("q_proj", "k_proj", "v_proj"):
+        U = mx.ones((sub_out, split))
+        V = mx.ones((split, in_dims))
+        weights[f"{sp}.U_packed"] = pack_binary(U)
+        weights[f"{sp}.V_packed"] = pack_binary(V)
+        weights[f"{sp}.U_shape"] = mx.array([sub_out, split])
+        weights[f"{sp}.V_shape"] = mx.array([split, in_dims])
+        for name in ("u1", "u2", "v1", "v2"):
+            weights[f"{sp}.{name}"] = mx.ones(
+                (sub_out if name == "u1" else split if name != "v2" else in_dims,)
+            )
+    q_bias = mx.arange(sub_out, dtype=mx.float32) + 1
+    weights["q_proj.bias"] = q_bias
+
+    class M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv_proj = nn.Linear(in_dims, 3 * sub_out, bias=True)
+
+    model = M()
+    model, weights, converted = prepare_littlebit_model(model, weights, fold=True)
+    assert converted and converted[0]["mode"] == "folded_fused"
+    model.load_weights(list(weights.items()), strict=True)
+    bias = mx.array(model.qkv_proj.bias)
+    assert bias.shape == (3 * sub_out,)
+    assert bias[:sub_out].tolist() == q_bias.tolist()
+    assert bias[sub_out:].tolist() == [0.0] * (2 * sub_out)
+
+
+def test_save_pipeline_preserves_quantization_config(tmp_path: Path):
+    model = _tiny_llama()
+    lb.quantize_model(model, split_dim=16, dtype=mx.float32)
+    d1 = tmp_path / "a"
+    lb.save_model(d1, model)
+    with_head, _ = lb.load_model(d1, head_bits=8)
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "generation_config.json").write_text("{}")
+
+    class DummyTokenizer:
+        def save_pretrained(self, path):
+            Path(path, "tokenizer.json").write_text("{}")
+
+    out = tmp_path / "out"
+    lb.save(
+        out, src, with_head, DummyTokenizer(),
+        dataclasses.asdict(with_head.args),
+    )
+    config = json.loads((out / "config.json").read_text())
+    assert config["quantization"]["bits"] == 8
+    reloaded, _ = lb.load_model(out)
+    assert isinstance(reloaded.lm_head, nn.QuantizedLinear)
+
+
+def test_tiled_kernel_validates_block_size():
+    from mlx_littlebit.kernels import binary_matmul_tiled
+
+    x = mx.zeros((2, 64))
+    w = mx.zeros((1, 8, 2), dtype=mx.uint32)
+    for bk in (0, 16, 48):
+        with pytest.raises(ValueError, match="multiple of 32"):
+            binary_matmul_tiled(x, w, 64, bk=bk)
+
+
+def test_lora_fuse_uses_folded_dtype():
+    base = lb.LittleBitLinear(16, 20, 6, bias=True)
+    base.W_in = mx.ones((6, 16), dtype=mx.bfloat16)
+    base.W_out = mx.ones((20, 6), dtype=mx.bfloat16)
+    base.bias = mx.zeros((20,), dtype=mx.bfloat16)
+    fused = base.to_lora(r=4).fuse()
+    assert fused.weight.dtype == mx.bfloat16
 
 
 def test_lora_fuse_works_on_folded_layer():

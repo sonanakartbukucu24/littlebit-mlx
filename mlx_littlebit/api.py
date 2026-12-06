@@ -65,6 +65,21 @@ def _upstream(name: str):
 # ---------------------------------------------------------------------------
 # Load
 # ---------------------------------------------------------------------------
+def _resolve_model_path(model_path):
+    """Accept local directories and Hugging Face repo ids alike."""
+    path = Path(model_path)
+    if path.exists():
+        return path
+    import mlx_lm.utils as utils
+
+    download = getattr(utils, "_download", None)
+    if download is not None:
+        return download(str(model_path))
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(str(model_path)))
+
+
 def load_model(
     model_path,
     lazy: bool = False,
@@ -74,7 +89,12 @@ def load_model(
     trust_remote_code: bool = False,
     **kwargs,
 ):
-    """``mlx_lm.utils.load_model`` that recognizes LittleBit checkpoints."""
+    """``mlx_lm.utils.load_model`` that recognizes LittleBit checkpoints.
+
+    ``model_path`` may be a local checkpoint directory or a Hugging Face repo
+    id; the latter is downloaded to the HF cache first.
+    """
+    model_path = _resolve_model_path(model_path)
     if is_littlebit_checkpoint(model_path, model_config):
         return load_littlebit_model(
             model_path,
@@ -167,6 +187,15 @@ def save(
         patch_mlx_lm = None
     if patch_mlx_lm is not None:
         patch_mlx_lm()
+    if config is not None and "quantization" not in config:
+        # mlx_lm.save writes config.json after save_model, so the quantization
+        # settings for a group-quantized head must be in this dict as well.
+        from .training import _quantization_config
+
+        quantized = _quantization_config(model)
+        if quantized:
+            config = dict(config)
+            config["quantization"] = quantized
     return _upstream("save")(
         dst_path,
         src_path_or_repo,
@@ -211,8 +240,10 @@ def quantize_model(
       mode="littlebit")``.
     * any other ``mode`` with ``config`` and/or ``bits`` forwards to mlx-lm's
       original quantizer unchanged.
-    * no mode/config/bits (the convenience form) still defaults to LittleBit,
-      matching earlier ``mlx_littlebit`` releases.
+    * a bare ``quantize_model(model)`` is rejected with a message asking for
+      ``mode="littlebit"`` or the mlx-lm arguments, instead of silently
+      picking LittleBit. Passing ``eff_bit``/``split_dim``/``residual``
+      without a mode still selects LittleBit for backwards compatibility.
 
     Both paths return ``(model, config)`` so call sites do not branch.
     """
@@ -227,6 +258,22 @@ def quantize_model(
             mode=mode,
             quant_predicate=quant_predicate,
         )
+
+    if not littlebit and config is None and bits is None:
+        # A bare quantize_model(model) previously defaulted to LittleBit even
+        # though mode said "affine". Require an explicit LittleBit selector so
+        # the mode argument is never silently ignored.
+        if eff_bit is None and split_dim is None and not residual:
+            raise ValueError(
+                "choose a quantization format: pass mode='littlebit' (and "
+                "optionally eff_bit/split_dim/residual), or mlx-lm's "
+                "config/group_size/bits arguments for the stock quantizer"
+            )
+        if quant_predicate is not None:
+            raise ValueError(
+                "quant_predicate is only used by mlx-lm's quantizer; pass "
+                "config/group_size/bits (and a non-littlebit mode) for it"
+            )
 
     if isinstance(config, dict):
         eff_bit = eff_bit if eff_bit is not None else config.get("eff_bit")
@@ -251,24 +298,27 @@ def quantize_model(
         exclude=exclude,
     )
     splits = sorted({info["split_dim"] for info in infos})
+    eff_bit = (
+        round(
+            sum(
+                info["split_dim"]
+                * (info["in_features"] + info["out_features"])
+                / (info["in_features"] * info["out_features"])
+                for info in infos
+            )
+            / len(infos),
+            4,
+        )
+        if infos
+        else 0.0
+    )
     out_config = {
         "mode": "littlebit",
         "quant_func": "LittleBitLinear",
         "quant_mod": "LittleBitLinear",
-        "eff_bit": (
-            round(
-                sum(
-                    info["split_dim"]
-                    * (info["in_features"] + info["out_features"])
-                    / (info["in_features"] * info["out_features"])
-                    for info in infos
-                )
-                / len(infos),
-                4,
-            )
-            if infos
-            else 0.0
-        ),
+        # eff_bit is per factor pair; eff_bit_total includes the residual pair.
+        "eff_bit": eff_bit,
+        "eff_bit_total": round(eff_bit * (2 if residual else 1), 4),
         "split_dim": splits[0] if len(splits) == 1 else splits,
         "residual": residual,
         "converted_layers": len(infos),

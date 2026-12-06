@@ -336,10 +336,10 @@ index 0000000..344c2c2
 +__all__ = ["pack_binary", "unpack_binary", "as_uint32"]
 diff --git a/python/mlx/nn/layers/littlebit_impl/kernels.py b/python/mlx/nn/layers/littlebit_impl/kernels.py
 new file mode 100644
-index 0000000..534ecc5
+index 0000000..2ff24fe
 --- /dev/null
 +++ b/python/mlx/nn/layers/littlebit_impl/kernels.py
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,574 @@
 +"""Metal kernels for LittleBit binary matmuls.
 +
 +Two execution paths, both reading the 1-bit packed factors directly (no dense
@@ -876,6 +876,10 @@ index 0000000..534ecc5
 +    M, K = x.shape[-2:]
 +    if K != k:
 +        raise ValueError(f"x has {K} columns, packed weight expects {k}")
++    if bk < 32 or bk % 32 != 0:
++        # The kernel unpacks whole 32-value words; a partial block would read
++        # past its tile.
++        raise ValueError(f"bk must be a positive multiple of 32, got {bk}")
 +    G, N, KW = w_packed.shape
 +    if KW != (K + 31) // 32 or (not shared and x.shape[0] != G):
 +        raise ValueError(f"shape mismatch: x {x.shape}, w {w_packed.shape}")
@@ -1394,10 +1398,10 @@ index 0000000..0fb51df
 +]
 diff --git a/python/mlx/nn/layers/littlebit_impl/training.py b/python/mlx/nn/layers/littlebit_impl/training.py
 new file mode 100644
-index 0000000..b6d0253
+index 0000000..3adb990
 --- /dev/null
 +++ b/python/mlx/nn/layers/littlebit_impl/training.py
-@@ -0,0 +1,1242 @@
+@@ -0,0 +1,1245 @@
 +"""Quantization, QAT and LoRA building blocks for LittleBit.
 +
 +The inference layers in :mod:`mlx_littlebit.layer` are deliberately static:
@@ -1467,7 +1471,6 @@ index 0000000..b6d0253
 +_FACTOR_KEYS = ("U", "V")
 +_SCALE_KEYS = ("u1", "u2", "v1", "v2")
 +_LEAF_NAMES = ("U", "V", "u1", "u2", "v1", "v2", "bias")
-+_ONE = 1.0
 +_EPS = 1e-8
 +
 +_FUSED_TO_SPLIT = {
@@ -1942,13 +1945,22 @@ index 0000000..b6d0253
 +        return y + (self.scale * z).astype(x.dtype)
 +
 +    def fuse(self, dequantize: bool = True) -> Linear:
-+        """Merge the adapter into a dense ``Linear``."""
++        """Merge the adapter into a dense ``Linear``.
++
++        ``dequantize`` is accepted for ``LoRALinear`` API compatibility; a
++        LoRA delta is a dense matrix, so the fused LittleBit layer is always
++        materialized as dense (dtype taken from the base layer).
++        """
 +        weight = self.linear.dequantized_weight().astype(mx.float32)
 +        weight = weight + self.scale * (self.lora_a @ self.lora_b).T
 +        has_bias = "bias" in self.linear
-+        # Folded LittleBitLinear has no ``dtype`` attribute; fall back to the
-+        # adapter/base weight dtype instead of assuming it exists.
-+        dtype = getattr(self.linear, "dtype", self.lora_a.dtype)
++        # Folded LittleBitLinear has no ``dtype`` attribute; use its folded
++        # factor dtype, then the adapter dtype, before falling back to float32.
++        dtype = getattr(self.linear, "dtype", None)
++        if dtype is None and "W_in" in self.linear:
++            dtype = self.linear["W_in"].dtype
++        if dtype is None:
++            dtype = self.lora_a.dtype
 +        fused = Linear(self.input_dims, self.output_dims, bias=has_bias)
 +        fused.weight = weight.astype(dtype)
 +        if has_bias:
@@ -2210,15 +2222,6 @@ index 0000000..b6d0253
 +# ---------------------------------------------------------------------------
 +# QAT helpers
 +# ---------------------------------------------------------------------------
-+def _trainable_keys(module: LittleBitTrainableLinear) -> List[str]:
-+    keys = list(_FACTOR_KEYS) + list(_SCALE_KEYS)
-+    if module.residual:
-+        keys += [f"{k}_R" for k in _FACTOR_KEYS + _SCALE_KEYS]
-+    if "bias" in module:
-+        keys.append("bias")
-+    return keys
-+
-+
 +def prepare_qat(
 +    model: Module,
 +    train_factors: bool = True,
@@ -2557,10 +2560,14 @@ index 0000000..b6d0253
 +        / (c["in_features"] * c["out_features"])
 +        for c in converted
 +    ]
++    eff_bit = round(sum(eff_bits) / len(eff_bits), 4)
 +    littlebit_config = {
 +        "quant_func": "LittleBitLinear",
 +        "quant_mod": "LittleBitLinear",
-+        "eff_bit": round(sum(eff_bits) / len(eff_bits), 4),
++        # eff_bit counts one factor pair; eff_bit_total includes the residual
++        # pair (the reference trainer uses the same convention).
++        "eff_bit": eff_bit,
++        "eff_bit_total": round(eff_bit * (2 if residual else 1), 4),
 +        "split_dim": splits[0] if len(splits) == 1 else splits,
 +        "residual": residual,
 +        "converted_layers": len(converted),

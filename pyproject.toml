@@ -8,7 +8,7 @@ version = "0.6.0"
 description = "Run Samsung Labs LittleBit sub-1-bit quantized models with MLX / mlx-lm"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { text = "MIT AND CC-BY-NC-4.0" }
 dependencies = [
     "mlx>=0.20",
     "mlx-lm>=0.20",

@@ -18,11 +18,12 @@ stays in the `mlx-metal` distribution, which `mlx-littlebit` depends on.
 # optional: MLX_SRC=/path/to/mlx-src MLX_LM_SRC=/path/to/mlx-lm-src OUT=/path/out ...
 ```
 
-The build script copies the LittleBit-integrated source trees (see `../integration/`) and
-reuses the `mlx.core` extension of the currently installed `mlx`, so it is
-machine/ABI specific (here CPython 3.14, macOS arm64). For another
-environment, build MLX from the LittleBit-integrated source or run the script
-there.
+The build script copies the LittleBit-integrated source trees (see
+`../integration/`) and reuses the `mlx.core` extension of the currently
+installed `mlx`, so it is machine/ABI specific (here CPython 3.14, macOS
+arm64). The resulting `mlx-littlebit` wheel is tagged for that interpreter and
+platform (e.g. `cp314-cp314-macosx_..._arm64`), not `py3-none-any`. For
+another environment, run the script there.
 
 ## Install
 

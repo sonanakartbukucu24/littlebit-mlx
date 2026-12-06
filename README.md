@@ -64,7 +64,7 @@ model, tokenizer = mlx_littlebit.load("path/to/littlebit-checkpoint")
 ```python
 from mlx_littlebit import load_model
 
-model, config = load_model("path/to/littlebit-checkpoint")
+model, config = load_model("path/to/littlebit-checkpoint")   # or "org/repo"
 print(config["littlebit"])      # eff_bit, split_dim, residual, converted_layers, ...
 ```
 
@@ -277,7 +277,8 @@ legacy `mlx_littlebit.patch()` provides the same dispatch for a stock mlx-lm.
 
 Quantization is a choice, so it takes mlx-lm's existing `mode` argument
 rather than inferring: `mode="littlebit"` selects this format, while
-`mode="affine"` / `"mxfp4"` / ... keep the stock path. LittleBit options can
+`mode="affine"` / `"mxfp4"` / ... keep the stock path. A bare
+`quantize_model(model)` is rejected so the mode is never silently ignored. LittleBit options can
 come from the config dict, mirroring mlx-lm's signature:
 `quantize_model(model, {"eff_bit": 0.55, "residual": True}, None, None,
 mode="littlebit")`.
@@ -306,8 +307,13 @@ dense, exactly like the reference checkpoints. `split_dim` can be given
 explicitly instead of a bit budget.
 
 Models loaded with `head_bits` (group-quantized embeddings/`lm_head`) can be
-saved again: `save_model` records the quantization settings in `config.json`
-and the loader recreates the quantized modules before loading their weights.
+saved again: `save_model`/`save` record the quantization settings in
+`config.json` and the loader recreates the quantized modules before loading
+their weights. If a checkpoint already carries `config["quantization"]`, that
+layout wins over a new `head_bits` argument.
+
+`littlebit_config.json` reports `eff_bit` per factor pair and
+`eff_bit_total` including the residual pair.
 
 ### QAT
 
@@ -449,7 +455,9 @@ compares logits against the mathematically equivalent dense model.
 
 ## License
 
-The LittleBit reference project is CC BY‑NC 4.0. The tiled-GEMM/GEMV Metal
+Package metadata declares `MIT AND CC-BY-NC-4.0`: the MLX/mlx-lm integration
+code is MIT, while the LittleBit layer/kernel code and derivative work are
+CC BY‑NC 4.0 (non-commercial). The LittleBit reference project is CC BY‑NC 4.0. The tiled-GEMM/GEMV Metal
 kernels in `mlx_littlebit/kernels.py` are adapted from the `littlebit_mlx`
 port (see `NOTICE`), which is also CC BY‑NC 4.0. Check the upstream license
 before redistributing this package, weights, or other derived work.

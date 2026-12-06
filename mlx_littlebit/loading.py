@@ -610,6 +610,10 @@ def prepare_littlebit_model(
                 else:
                     w_ins, w_outs, biases = [], [], []
                     any_res = False
+                    # The fused module decides whether a bias is needed; some
+                    # sub-projections may not store one. Missing sub-biases are
+                    # filled with zeros instead of dropping the concat.
+                    has_bias = "bias" in module
                     for sp, sub_out in zip(sub_paths, sub_outs):
                         factors, res = _extract_factors(weights, sp, sub_out, in_dims)
                         any_res = any_res or res
@@ -619,7 +623,10 @@ def prepare_littlebit_model(
                         w_ins.append(wi)
                         w_outs.append(wo)
                         if has_bias:
-                            biases.append(weights[f"{sp}.bias"])
+                            sub_bias = weights.get(f"{sp}.bias")
+                            if sub_bias is None:
+                                sub_bias = mx.zeros((sub_out,), dtype=dtype)
+                            biases.append(sub_bias.astype(dtype))
                         for key in [k for k in weights if k == sp or k.startswith(sp + ".")]:
                             del weights[key]
                     W_in = mx.concatenate(w_ins, axis=0)
@@ -731,8 +738,11 @@ def load_littlebit_model(
     # checkpoint was created (e.g. a `head_bits=8` model saved back). mlx-lm
     # stores that as config["quantization"]; apply it before loading weights so
     # the QuantizedLinear/Embedding modules exist to receive scales/biases.
-    quantization = None if head_bits else config.get("quantization")
-    if isinstance(quantization, dict) and quantization:
+    # The checkpoint's own quantization layout wins: its tensors are already
+    # packed (scales/biases), so head_bits cannot re-quantize them safely.
+    quantization = config.get("quantization")
+    checkpoint_quantized = isinstance(quantization, dict) and bool(quantization)
+    if checkpoint_quantized:
         def class_predicate(path, module):
             if path in quantization:
                 return quantization[path]
@@ -750,7 +760,7 @@ def load_littlebit_model(
 
     model.load_weights(list(weights.items()), strict=strict)
 
-    if head_bits:
+    if head_bits and not checkpoint_quantized:
         # LittleBit keeps embeddings/lm_head dense; quantizing them removes
         # most of the remaining per-token weight bandwidth on large vocabs.
         nn.quantize(

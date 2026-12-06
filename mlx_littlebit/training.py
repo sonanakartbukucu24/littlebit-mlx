@@ -62,7 +62,6 @@ from .layer import (
 _FACTOR_KEYS = ("U", "V")
 _SCALE_KEYS = ("u1", "u2", "v1", "v2")
 _LEAF_NAMES = ("U", "V", "u1", "u2", "v1", "v2", "bias")
-_ONE = 1.0
 _EPS = 1e-8
 
 _FUSED_TO_SPLIT = {
@@ -537,13 +536,22 @@ class LoRALittleBitLinear(nn.Module):
         return y + (self.scale * z).astype(x.dtype)
 
     def fuse(self, dequantize: bool = True) -> nn.Linear:
-        """Merge the adapter into a dense ``nn.Linear``."""
+        """Merge the adapter into a dense ``nn.Linear``.
+
+        ``dequantize`` is accepted for ``LoRALinear`` API compatibility; a
+        LoRA delta is a dense matrix, so the fused LittleBit layer is always
+        materialized as dense (dtype taken from the base layer).
+        """
         weight = self.linear.dequantized_weight().astype(mx.float32)
         weight = weight + self.scale * (self.lora_a @ self.lora_b).T
         has_bias = "bias" in self.linear
-        # Folded LittleBitLinear has no ``dtype`` attribute; fall back to the
-        # adapter/base weight dtype instead of assuming it exists.
-        dtype = getattr(self.linear, "dtype", self.lora_a.dtype)
+        # Folded LittleBitLinear has no ``dtype`` attribute; use its folded
+        # factor dtype, then the adapter dtype, before falling back to float32.
+        dtype = getattr(self.linear, "dtype", None)
+        if dtype is None and "W_in" in self.linear:
+            dtype = self.linear["W_in"].dtype
+        if dtype is None:
+            dtype = self.lora_a.dtype
         fused = nn.Linear(self.input_dims, self.output_dims, bias=has_bias)
         fused.weight = weight.astype(dtype)
         if has_bias:
@@ -805,15 +813,6 @@ def unpack_model(model: nn.Module) -> List[str]:
 # ---------------------------------------------------------------------------
 # QAT helpers
 # ---------------------------------------------------------------------------
-def _trainable_keys(module: LittleBitTrainableLinear) -> List[str]:
-    keys = list(_FACTOR_KEYS) + list(_SCALE_KEYS)
-    if module.residual:
-        keys += [f"{k}_R" for k in _FACTOR_KEYS + _SCALE_KEYS]
-    if "bias" in module:
-        keys.append("bias")
-    return keys
-
-
 def prepare_qat(
     model: nn.Module,
     train_factors: bool = True,
@@ -1152,10 +1151,14 @@ def save_littlebit_checkpoint(
         / (c["in_features"] * c["out_features"])
         for c in converted
     ]
+    eff_bit = round(sum(eff_bits) / len(eff_bits), 4)
     littlebit_config = {
         "quant_func": "LittleBitLinear",
         "quant_mod": "LittleBitLinear",
-        "eff_bit": round(sum(eff_bits) / len(eff_bits), 4),
+        # eff_bit counts one factor pair; eff_bit_total includes the residual
+        # pair (the reference trainer uses the same convention).
+        "eff_bit": eff_bit,
+        "eff_bit_total": round(eff_bit * (2 if residual else 1), 4),
         "split_dim": splits[0] if len(splits) == 1 else splits,
         "residual": residual,
         "converted_layers": len(converted),

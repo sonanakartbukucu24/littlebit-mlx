@@ -19,7 +19,8 @@ mkdir -p "$OUT" "$BUILD/mlx-littlebit" "$BUILD/mlx-littlebit-lm"
 
 # --- mlx-littlebit ---------------------------------------------------------
 rsync -a --exclude '__pycache__' "$MLX_SRC/python/mlx/" "$BUILD/mlx-littlebit/mlx/"
-cp "$HERE/mlx-littlebit/pyproject.toml" "$HERE/mlx-littlebit/README.md" "$BUILD/mlx-littlebit/"
+cp "$HERE/mlx-littlebit/pyproject.toml" "$HERE/mlx-littlebit/setup.py" \
+   "$HERE/mlx-littlebit/README.md" "$BUILD/mlx-littlebit/"
 cp "$MLX_SRC/LICENSE" "$MLX_SRC/NOTICE-littlebit.md" "$BUILD/mlx-littlebit/"
 
 # Reuse the compiled binding from the *currently installed* mlx (same ABI).
