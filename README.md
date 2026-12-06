@@ -1,5 +1,15 @@
 # mlx-littlebit
 
+[![CI](https://github.com/Om1f/mlx-littlebit/actions/workflows/ci.yml/badge.svg)](https://github.com/Om1f/mlx-littlebit/actions/workflows/ci.yml)
+[![License: MIT + CC BY-NC 4.0](https://img.shields.io/badge/license-MIT%20%2B%20CC--BY--NC%204.0-blue)](NOTICE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](pyproject.toml)
+[![MLX 0.32.4](https://img.shields.io/badge/MLX-0.32.4-orange)](https://github.com/ml-explore/mlx)
+
+**An 8B LLM in 1.19 GB of RAM at ~55 tok/s on a 16 GB Mac.** LittleBit keeps
+the binary factors bit-packed and evaluates them directly in Metal; this
+package brings the layer, the loader and the training path (QAT + LoRA) to
+the MLX / mlx-lm stack.
+
 Run **Samsung Labs [LittleBit](https://github.com/SamsungLabs/LittleBit)**
 sub‑1‑bit quantized models with **MLX** on Apple Silicon.
 
@@ -58,6 +68,21 @@ model, tokenizer = mlx_littlebit.load("path/to/littlebit-checkpoint")
 
 `mlx_littlebit.patch()` still exists for applications that must keep the stock
 `mlx_lm` modules, but it is no longer the recommended or primary path.
+
+## Interactive chat
+
+[`examples/chat.py`](examples/chat.py) is a small streaming REPL. It works from
+any directory and with either install path (standalone package or drop-in
+distributions):
+
+```bash
+python examples/chat.py models/qwen3-8b-littlebit                 # packed, 2.98 GB
+python examples/chat.py models/qwen3-8b-littlebit --head-bits 8   # 1.81 GB, ~47.5 tok/s
+python examples/chat.py LittleBitLLM/littlebit-qwen3-8b-0.55bpw   # HF repo id
+```
+
+It prints each token as it arrives and a `tokens / tok/s / peak GB` line after
+every reply. `--max-tokens`, `--temp` and `--fold` are available as flags.
 
 ## Direct loading
 
