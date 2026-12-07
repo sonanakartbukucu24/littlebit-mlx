@@ -109,7 +109,7 @@ Training on a Mac is for small models and for studying the method: Qwen3-0.6B ru
 
 ### Inside mlx-lm
 
-LittleBit can also run inside mlx-lm as a quantization method of its own, with an `mlx_lm.littlebit` training command. That code is in [`integrations/`](integrations/README.md), with its own README: a patch for an mlx-lm clone and the `mlx-lm-littlebit` pip package for the unmodified mlx-lm. The package (0.3.0) also adds LoRA, randomized SVD and faster mixed-precision training.
+LittleBit can also run inside mlx-lm as a quantization method of its own, with an `mlx_lm.littlebit` training command. That code is in [`integrations/`](integrations/README.md), with its own README: a patch for an mlx-lm clone and the `mlx-lm-littlebit` pip package for the unmodified mlx-lm. The package (0.3.1) also adds LoRA, randomized SVD, faster mixed-precision training and export to a dense MLX checkpoint.
 
 ### Benchmarks
 
@@ -301,7 +301,7 @@ Mac'te eğitim küçük modeller ve yöntemi incelemek içindir: Qwen3-0.6B ~198
 
 ### mlx-lm içinde
 
-LittleBit, mlx-lm içinde de ayrı bir kuantizasyon yöntemi olarak, `mlx_lm.littlebit` eğitim komutuyla birlikte çalışabilir. O kod, kendi README'siyle [`integrations/`](integrations/README.md) klasöründe: bir mlx-lm klonu için patch ve değiştirilmemiş mlx-lm için `mlx-lm-littlebit` pip paketi. Paket (0.3.0) ayrıca LoRA, randomized SVD ve daha hızlı karışık hassasiyetli eğitim ekler.
+LittleBit, mlx-lm içinde de ayrı bir kuantizasyon yöntemi olarak, `mlx_lm.littlebit` eğitim komutuyla birlikte çalışabilir. O kod, kendi README'siyle [`integrations/`](integrations/README.md) klasöründe: bir mlx-lm klonu için patch ve değiştirilmemiş mlx-lm için `mlx-lm-littlebit` pip paketi. Paket (0.3.1) ayrıca LoRA, randomized SVD, daha hızlı karışık hassasiyetli eğitim ve yoğun bir MLX checkpoint'ine dışa aktarma ekler.
 
 ### Ölçümler
 
