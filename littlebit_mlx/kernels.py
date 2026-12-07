@@ -121,7 +121,7 @@ def binary_matmul(x: mx.array, w_packed: mx.array, k: int) -> mx.array:
 #     out[m, n] = sum_g wscale[g, n] * sum_k x[g, m, k] * S[g, n, k]
 #
 # On Qwen3-8B shapes this stage is 15-20% faster than binary_matmul + scale +
-# sum. Idea from the byOm1f branch (mlx_littlebit.kernels.binary_matmul_sum).
+# sum.
 # ---------------------------------------------------------------------------
 
 _SUM_SOURCE = r"""
