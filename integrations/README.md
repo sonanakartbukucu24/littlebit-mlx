@@ -83,7 +83,7 @@ mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
 
-mlx-lm has no plugin interface for quantization methods. The wheel installs `mlx_lm_littlebit.pth`: at Python start it adds an import hook that imports nothing heavy, and when `mlx_lm.utils` is imported, the hook wraps `load_model` and `save_model`. LittleBit checkpoints load with LittleBit layers and LittleBit models save in the PyTorch checkpoint layout; everything else goes to mlx-lm unchanged. `MLX_LM_LITTLEBIT_DISABLE=1` turns the hook off. The package has its own README (shown on PyPI), license files and 23 tests.
+mlx-lm has no plugin interface for quantization methods. The wheel installs `mlx_lm_littlebit.pth`: at Python start it adds an import hook that imports nothing heavy, and when `mlx_lm.utils` is imported, the hook wraps `load_model` and `save_model`. LittleBit checkpoints load with LittleBit layers and LittleBit models save in the PyTorch checkpoint layout; everything else goes to mlx-lm unchanged. `MLX_LM_LITTLEBIT_DISABLE=1` turns the hook off. The package has its own README (shown on PyPI), license files and 27 tests.
 
 Version 0.2.0 adds the following on top of the faithful port (only in this package for now; the patch for an mlx-lm clone does not have them yet):
 
@@ -99,6 +99,8 @@ Version 0.3.0 makes training faster and lighter, without a loss in the measured 
 
 On Qwen3-0.6B (0.55 bits per weight, residual, ITQ, M4 16 GB) a training step went from 5.5 s and 15.0 GB to 1.5 s and 7.9 GB, and the initialization from 183 s to 70 s (32 s with `--svd randomized`). The package README has the measurements. In a three-seed comparison with the same plain training loop, warmup and cosine decay, 200 steps, the 0.3.0 defaults reached WikiText-2 perplexity 1035 / 1380 / 1148 at 0.544 bits per weight. The thin SVD is also in the `littlebit_mlx` package and in the mlx-lm patch; the other 0.3.0 changes are only in this package.
 
+Version 0.3.1 adds `mlx_lm.littlebit_dequantize`, which writes a LittleBit checkpoint as a dense one that an mlx-lm without this package loads (35 s and 6.5 GB of memory for the Qwen3-8B shapes; the output has the size of the original model). The package README describes it.
+
 The bit budget counts the residual pair and the scales, as the PyTorch code does: `--eff-bit 0.55 --residual` gives `split_dim` 544 for a 4096×4096 layer, not 1120.
 
 Measured again on 2026-12-07, with and without the ITQ initialization (`--use-itq`). Qwen3-0.6B, `--eff-bit 0.55 --residual` (0.544 bits per weight), 200 steps of the same plain loop on WikiText-2 train (batch 2 × 512 tokens, AdamW, 10 warmup steps to 1e-4, then cosine decay), WikiText-2 test perplexity on 32 × 512 tokens, M4 16 GB, three seeds:
@@ -112,9 +114,9 @@ ITQ lowers the perplexity by 22 % for 16 s more initialization, paid once per co
 
 | check | result |
 |---|---|
-| `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` and `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `python -m build` | `mlx_lm_littlebit-0.3.1.tar.gz` and `mlx_lm_littlebit-0.3.1-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | passes for both files |
-| wheel in a clean virtual environment | 22 tests pass; the 23rd needs the test fixtures of this repository and is skipped outside it (it passes inside it); Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
+| wheel in a clean virtual environment | 25 tests pass; the other 2 need the test fixtures of this repository and are skipped outside it (they pass inside it); Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
 | PyTorch checkpoints (Llama, Phi-3 fixtures) loaded and saved again | same tensor names, shapes, packed signs and scales |
 | stock `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 steps, 4 layers | validation loss 17.2 → 4.7 |
 | stock `mlx_lm.fuse` on that adapter | 1-bit model with 28 adapters, loads and generates; `--dequantize` gives dense layers |
@@ -211,7 +213,7 @@ mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merha
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
 
-mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_lm_littlebit.pth` dosyasını kurar: Python açılırken ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler; `mlx_lm.utils` içe aktarıldığında kanca `load_model` ve `save_model`'ı sarmalar. LittleBit checkpoint'leri LittleBit katmanlarıyla yüklenir, LittleBit modelleri PyTorch checkpoint düzeninde kaydedilir; geri kalan her şey hiç değişmeden mlx-lm'e gider. `MLX_LM_LITTLEBIT_DISABLE=1` kancayı kapatır. Paketin kendi README'si (PyPI'da görünen), lisans dosyaları ve 23 testi var.
+mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_lm_littlebit.pth` dosyasını kurar: Python açılırken ağır hiçbir şey yüklemeyen bir içe aktarma kancası ekler; `mlx_lm.utils` içe aktarıldığında kanca `load_model` ve `save_model`'ı sarmalar. LittleBit checkpoint'leri LittleBit katmanlarıyla yüklenir, LittleBit modelleri PyTorch checkpoint düzeninde kaydedilir; geri kalan her şey hiç değişmeden mlx-lm'e gider. `MLX_LM_LITTLEBIT_DISABLE=1` kancayı kapatır. Paketin kendi README'si (PyPI'da görünen), lisans dosyaları ve 27 testi var.
 
 0.2.0 sürümü, orijinale sadık portun üzerine şunları ekler (şimdilik yalnızca bu pakette; mlx-lm klonu için olan patch'te henüz yok):
 
@@ -227,6 +229,8 @@ mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_
 
 Qwen3-0.6B'de (0.55 bit/ağırlık, residual, ITQ, M4 16 GB) bir eğitim adımı 5,5 s ve 15,0 GB'tan 1,5 s ve 7,9 GB'a, başlatma 183 s'den 70 s'ye indi (`--svd randomized` ile 32 s). Ölçümler paketin README'sinde. Aynı sade eğitim döngüsüyle (warmup ve cosine düşüş, 200 adım) yapılan üç tohumluk karşılaştırmada 0.3.0 varsayılanları 0,544 bit/ağırlıkta WikiText-2 perplexity 1035 / 1380 / 1148'e ulaştı. Thin SVD `littlebit_mlx` paketinde ve mlx-lm patch'inde de var; 0.3.0'ın diğer değişiklikleri yalnızca bu pakette.
 
+0.3.1 sürümü `mlx_lm.littlebit_dequantize` komutunu ekler: bir LittleBit checkpoint'ini, bu paketin kurulu olmadığı bir mlx-lm'in yüklediği yoğun bir checkpoint olarak yazar (Qwen3-8B boyutlarında 35 s ve 6,5 GB bellek; çıktı orijinal model boyutundadır). Ayrıntılar paketin README'sinde.
+
 Bit bütçesi, PyTorch kodundaki gibi residual çifti ve ölçekleri de sayar: 4096×4096 bir katmanda `--eff-bit 0.55 --residual` ile `split_dim` 1120 değil 544 olur.
 
 2026-12-07'de ITQ başlatması (`--use-itq`) açık ve kapalı olarak yeniden ölçüldü. Qwen3-0.6B, `--eff-bit 0.55 --residual` (0,544 bit/ağırlık), WikiText-2 train üzerinde aynı sade döngüyle 200 adım (batch 2 × 512 token, AdamW, 1e-4'e 10 adım warmup, ardından cosine düşüş), 32 × 512 token üzerinde WikiText-2 test perplexity, M4 16 GB, üç tohum:
@@ -240,9 +244,9 @@ ITQ, dönüştürme başına bir kez ödenen 16 s'lik ek başlatma karşılığ�
 
 | kontrol | sonuç |
 |---|---|
-| `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` ve `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
+| `python -m build` | `mlx_lm_littlebit-0.3.1.tar.gz` ve `mlx_lm_littlebit-0.3.1-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | iki dosya için de geçiyor |
-| wheel, temiz bir sanal ortamda | 22 test geçiyor; 23. test bu deponun test verilerine ihtiyaç duyar, depo dışında atlanır (depo içinde geçer); Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
+| wheel, temiz bir sanal ortamda | 25 test geçiyor; diğer 2 test bu deponun test verilerine ihtiyaç duyar, depo dışında atlanır (depo içinde geçer); Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
 | PyTorch checkpoint'leri (Llama, Phi-3 fixture'ları) yüklenip yeniden kaydedildiğinde | aynı tensör adları, şekiller, paketli işaretler ve ölçekler |
 | standart `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 adım, 4 katman | doğrulama kaybı 17,2 → 4,7 |
 | o adaptörle standart `mlx_lm.fuse` | 28 adaptörlü 1-bit model; yükleniyor ve metin üretiyor; `--dequantize` yoğun katmanlar veriyor |

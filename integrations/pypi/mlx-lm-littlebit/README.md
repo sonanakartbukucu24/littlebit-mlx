@@ -106,6 +106,16 @@ mlx_lm.fuse --model <littlebit model> --adapter-path adapters --save-path fused
 
 The adapters train on top of the frozen 1-bit layers (the Metal kernels get a backward pass in training mode). `mlx_lm.fuse` keeps the model at 1 bit: each adapter is saved as a small 16-bit side branch (`<layer>.lora_a`, `<layer>.lora_b`) next to the packed factors, and this package loads it back. The original PyTorch code does not know these two tensors. `mlx_lm.fuse --dequantize` merges the adapters into dense 16-bit layers instead.
 
+### Dense export
+
+`mlx_lm.littlebit_dequantize` (from version 0.3.1) writes a LittleBit checkpoint as a dense one, for an mlx-lm without this package and for tools that read only dense weights:
+
+```bash
+mlx_lm.littlebit_dequantize --model <littlebit model> --mlx-path dense
+```
+
+Each LittleBit layer becomes one dense weight: the product of its factors, with the residual pair and a fused LoRA adapter. Phi-3 q/k/v layers are joined back into `qkv_proj`. The output has the size of the original model, so keep the LittleBit checkpoint for running on a Mac. The conversion reads one layer at a time and writes shards as they fill (`--max-shard-gb`, 2 by default); `--dtype` sets the output type (default: that of the checkpoint). On the Qwen3-8B shapes it takes 35 s and 6.5 GB of memory on an M4 16 GB, and gives 15 GB of bfloat16 weights that a plain mlx-lm loads. In Python: `dequantize_checkpoint(model_path, mlx_path)`.
+
 ### Validation
 
 This code comes from the [littlebit-mlx](https://github.com/sonanakartbukucu24/littlebit-mlx) port, where it is checked against the original PyTorch code: Qwen3-8B 0.55 bpw gives WikiText-2 perplexity 24.489 (original 24.475), C4 32.091 (32.098) and ARC-Easy 0.444024 (0.444024); training gives the same forward outputs and gradients (error ≤ 1e-6). The tests check that a PyTorch checkpoint loaded and saved again keeps the same tensor names, shapes, signs and scales.
@@ -222,6 +232,16 @@ mlx_lm.fuse --model <littlebit modeli> --adapter-path adapters --save-path fused
 ```
 
 Adaptörler donmuş 1-bit katmanların üzerinde eğitilir (eğitim modunda Metal çekirdeklerine geri yayılım eklenir). `mlx_lm.fuse` modeli 1 bitte tutar: her adaptör, paketli çarpanların yanında küçük bir 16-bit yan dal (`<katman>.lora_a`, `<katman>.lora_b`) olarak kaydedilir ve bu paket onu geri yükler. Orijinal PyTorch kodu bu iki tensörü tanımaz. `mlx_lm.fuse --dequantize` ise adaptörleri yoğun 16-bit katmanlara gömer.
+
+### Yoğun dışa aktarma
+
+`mlx_lm.littlebit_dequantize` (0.3.1 sürümünden itibaren) bir LittleBit checkpoint'ini yoğun bir checkpoint olarak yazar; bu paketin kurulu olmadığı bir mlx-lm ve yalnızca yoğun ağırlık okuyan araçlar için:
+
+```bash
+mlx_lm.littlebit_dequantize --model <littlebit modeli> --mlx-path dense
+```
+
+Her LittleBit katmanı tek bir yoğun ağırlık olur: çarpanlarının çarpımı, residual çift ve birleştirilmiş LoRA adaptörü dahil. Phi-3'ün q/k/v katmanları yeniden `qkv_proj` olarak birleştirilir. Çıktı orijinal model boyutundadır; Mac'te çalıştırmak için LittleBit checkpoint'ini saklayın. Dönüştürme her seferinde bir katman okur ve dolan parçaları diske yazar (`--max-shard-gb`, varsayılan 2); `--dtype` çıktı türünü seçer (varsayılan: checkpoint'inki). Qwen3-8B boyutlarında M4 16 GB'ta 35 s ve 6,5 GB bellek sürer ve standart bir mlx-lm'in yüklediği 15 GB bfloat16 ağırlık üretir. Python'da: `dequantize_checkpoint(model_path, mlx_path)`.
 
 ### Doğrulama
 
