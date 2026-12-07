@@ -101,6 +101,15 @@ On Qwen3-0.6B (0.55 bits per weight, residual, ITQ, M4 16 GB) a training step we
 
 The bit budget counts the residual pair and the scales, as the PyTorch code does: `--eff-bit 0.55 --residual` gives `split_dim` 544 for a 4096×4096 layer, not 1120.
 
+Measured again on 2026-12-07, with and without the ITQ initialization (`--use-itq`). Qwen3-0.6B, `--eff-bit 0.55 --residual` (0.544 bits per weight), 200 steps of the same plain loop on WikiText-2 train (batch 2 × 512 tokens, AdamW, 10 warmup steps to 1e-4, then cosine decay), WikiText-2 test perplexity on 32 × 512 tokens, M4 16 GB, three seeds:
+
+| | perplexity, seeds 0 / 1 / 2 | geometric mean | spread (max / min) | step | peak memory | initialization |
+|---|---|---|---|---|---|---|
+| with ITQ | 1035 / 1380 / 1148 | **1179** | 1.33× | 1.29 s | 7.9 GB | 70 s |
+| without ITQ | 1548 / 1457 / 1559 | 1521 | 1.07× | 1.45 s | 7.9 GB | 54 s |
+
+ITQ lowers the perplexity by 22 % for 16 s more initialization, paid once per conversion. Without ITQ every seed starts from the same factors and only the data order changes, so the spread is smaller: part of the spread with ITQ comes from its random starting rotation. The seed 0 result with ITQ is the same as in the run of 2026-12-05 (1035), so the measurement repeats. The step times are those of seed 0.
+
 | check | result |
 |---|---|
 | `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` and `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
@@ -219,6 +228,15 @@ mlx-lm'de kuantizasyon yöntemleri için bir eklenti arayüzü yok. Wheel, `mlx_
 Qwen3-0.6B'de (0.55 bit/ağırlık, residual, ITQ, M4 16 GB) bir eğitim adımı 5,5 s ve 15,0 GB'tan 1,5 s ve 7,9 GB'a, başlatma 183 s'den 70 s'ye indi (`--svd randomized` ile 32 s). Ölçümler paketin README'sinde. Aynı sade eğitim döngüsüyle (warmup ve cosine düşüş, 200 adım) yapılan üç tohumluk karşılaştırmada 0.3.0 varsayılanları 0,544 bit/ağırlıkta WikiText-2 perplexity 1035 / 1380 / 1148'e ulaştı. Thin SVD `littlebit_mlx` paketinde ve mlx-lm patch'inde de var; 0.3.0'ın diğer değişiklikleri yalnızca bu pakette.
 
 Bit bütçesi, PyTorch kodundaki gibi residual çifti ve ölçekleri de sayar: 4096×4096 bir katmanda `--eff-bit 0.55 --residual` ile `split_dim` 1120 değil 544 olur.
+
+2026-12-07'de ITQ başlatması (`--use-itq`) açık ve kapalı olarak yeniden ölçüldü. Qwen3-0.6B, `--eff-bit 0.55 --residual` (0,544 bit/ağırlık), WikiText-2 train üzerinde aynı sade döngüyle 200 adım (batch 2 × 512 token, AdamW, 1e-4'e 10 adım warmup, ardından cosine düşüş), 32 × 512 token üzerinde WikiText-2 test perplexity, M4 16 GB, üç tohum:
+
+| | perplexity, tohum 0 / 1 / 2 | geometrik ortalama | yayılım (en büyük / en küçük) | adım | en yüksek bellek | başlatma |
+|---|---|---|---|---|---|---|
+| ITQ ile | 1035 / 1380 / 1148 | **1179** | 1,33× | 1,29 s | 7,9 GB | 70 s |
+| ITQ olmadan | 1548 / 1457 / 1559 | 1521 | 1,07× | 1,45 s | 7,9 GB | 54 s |
+
+ITQ, dönüştürme başına bir kez ödenen 16 s'lik ek başlatma karşılığında perplexity'yi %22 düşürür. ITQ olmadan her tohum aynı çarpanlarla başlar, yalnızca veri sırası değişir; bu yüzden yayılım daha küçüktür: ITQ'lu yayılımın bir kısmı, rastgele başlangıç döndürmesinden gelir. ITQ'lu tohum 0 sonucu, 2026-12-05 ölçümüyle aynı (1035); yani ölçüm tekrarlanabiliyor. Adım süreleri tohum 0'ınkiler.
 
 | kontrol | sonuç |
 |---|---|
