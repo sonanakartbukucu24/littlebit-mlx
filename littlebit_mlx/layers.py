@@ -20,13 +20,20 @@ Three execution modes:
     PyTorch fold_for_inference(). Fastest, but the factors take 16 bits each.
 """
 
+import math
+import warnings
+
 import mlx.core as mx
 import mlx.nn as nn
 
-from .kernels import MAX_M, binary_matmul, binary_matmul_tiled
+from .kernels import MAX_M, binary_matmul, binary_matmul_sum, binary_matmul_tiled
 from .packing import as_uint32, pack_signs, unpack_signs
 
 MODES = ("packed", "folded")
+
+# Largest folded weight magnitude accepted in fp16. Well below the fp16 limit
+# (65504) so that x @ W_in.T and h @ W_out.T keep headroom as well.
+FP16_SAFE_MAX = 1e4
 
 
 def _row(v: mx.array) -> mx.array:
@@ -60,17 +67,27 @@ class LittleBitLinear(nn.Module):
 
         self.v2 = v2.astype(dtype)[:, None, :]
         self.v1u2 = v1u2.astype(mx.float32)[:, None, :]
-        self.u1 = u1.astype(mx.float32)[:, None, :]
+        self.u1 = u1.astype(mx.float32)  # (G, out)
         if bias is not None:
             self.bias = bias.astype(dtype)
 
-        if mode == "packed":
+        folded = None
+        if mode == "folded":
+            folded = self._fold(V_packed, U_packed, dtype)
+            if folded is None:
+                # Like the PyTorch fold_for_inference(), fp16 does not fold when it
+                # is unsafe; the packed path accumulates in fp32 instead.
+                warnings.warn(
+                    f"LittleBitLinear({in_features}->{out_features}): folded weights exceed "
+                    f"the fp16-safe range even after balancing; using packed mode for this layer.",
+                    stacklevel=2,
+                )
+                self.mode = "packed"
+        if folded is None:
             self.V_packed = V_packed
             self.U_packed = U_packed
         else:
-            W_in, W_out = self._fold(V_packed, U_packed, dtype)
-            self.W_in = W_in
-            self.W_out = W_out
+            self.W_in, self.W_out = folded
         self.freeze()
 
     # ------------------------------------------------------------------ build
@@ -118,12 +135,21 @@ class LittleBitLinear(nn.Module):
         )
 
     def _fold(self, V_packed, U_packed, dtype):
-        """W_in (G*s, in) = v1u2 * Vq * v2, W_out (out, G*s) = u1 * Uq; branches concatenated."""
+        """W_in (G*s, in) = v1u2 * Vq * v2, W_out (out, G*s) = u1 * Uq; branches concatenated.
+
+        For fp16, each branch is rebalanced by a power of two (W_in / 2^k,
+        W_out * 2^k: exact, the product is unchanged) so both matrices sit in
+        the middle of the fp16 range. Returns None if they still do not fit.
+        """
         s = self.split_dim
         Vq = unpack_signs(V_packed, self.in_features, mx.float32)  # (G, s, in)
         Uq = unpack_signs(U_packed, s, mx.float32)  # (G, out, s)
         W_in = self.v1u2.transpose(0, 2, 1) * Vq * self.v2.astype(mx.float32)
-        W_out = self.u1.transpose(0, 2, 1) * Uq
+        W_out = self.u1[:, :, None] * Uq
+        if dtype == mx.float16:
+            W_in, W_out = _balance_pow2(W_in, W_out)
+            if max(mx.abs(W_in).max().item(), mx.abs(W_out).max().item()) > FP16_SAFE_MAX:
+                return None
         W_in = W_in.reshape(-1, self.in_features)
         W_out = W_out.transpose(1, 0, 2).reshape(self.out_features, -1)
         return W_in.astype(dtype), W_out.astype(dtype)
@@ -149,8 +175,8 @@ class LittleBitLinear(nn.Module):
     def _forward_kernel(self, x2):
         xs = x2.astype(self.dtype)[None] * self.v2  # (G, M, in)
         h = binary_matmul(xs, self.V_packed, self.in_features) * self.v1u2  # (G, M, s) f32
-        o = binary_matmul(h, self.U_packed, self.split_dim)  # (G, M, out) f32
-        return (o * self.u1).sum(axis=0)
+        # Stage 2: branches, u1 and the branch sum in one kernel (see binary_matmul_sum).
+        return binary_matmul_sum(h, self.U_packed, self.split_dim, self.u1)  # (M, out) f32
 
     def _forward_tiled(self, x2):
         # Two fused launches: scales and the branch sum happen inside the kernel.
@@ -166,7 +192,7 @@ class LittleBitLinear(nn.Module):
         )  # (G, M, s)
         return binary_matmul_tiled(
             h, self.U_packed, self.split_dim,
-            wscale=self.u1[:, 0, :], sum_branches=True, out_dtype=self.dtype,
+            wscale=self.u1, sum_branches=True, out_dtype=self.dtype,
         )  # (M, out)
 
     # ----------------------------------------------------------------- misc
@@ -183,6 +209,20 @@ class LittleBitLinear(nn.Module):
             f"split_dim={self.split_dim}, residual={self.branches == 2}, mode={self.mode}, "
             f"bias={'bias' in self}"
         )
+
+
+def _balance_pow2(W_in: mx.array, W_out: mx.array):
+    """Per branch g, move a power of two from the larger of W_in[g] / W_out[g] to the other.
+
+    W_out[g] @ W_in[g] is unchanged exactly (scaling by 2^k only shifts exponents).
+    """
+    max_in = mx.abs(W_in).max(axis=(1, 2)).tolist()
+    max_out = mx.abs(W_out).max(axis=(1, 2)).tolist()
+    shifts = []
+    for a, b in zip(max_in, max_out):
+        shifts.append(round(0.5 * (math.log2(a) - math.log2(b))) if a > 0 and b > 0 else 0)
+    scale = mx.array([2.0 ** k for k in shifts], dtype=mx.float32)[:, None, None]
+    return W_in / scale, W_out * scale
 
 
 class ConcatLinear(nn.Module):

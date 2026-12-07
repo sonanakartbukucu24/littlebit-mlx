@@ -3,3 +3,9 @@ __pycache__/
 .DS_Store
 *.safetensors
 *.npy
+build/
+*.egg-info/
+dist/
+!tests/fixtures/**/*.safetensors
+/mlx-lm/
+.pytest_cache/

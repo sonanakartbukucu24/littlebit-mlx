@@ -1,0 +1,25 @@
+mlx-lm-littlebit
+
+LittleBit sub-1-bit quantization for mlx-lm, derived from:
+
+  SamsungLabs/LittleBit
+  https://github.com/SamsungLabs/LittleBit
+
+  LittleBit: Ultra Low-Bit Quantization via Latent Factorization
+  Banseok Lee, Dongkyu Kim, Youngcheon You, Youngmin Kim. NeurIPS 2025.
+
+  LittleBit-2: Maximizing the Spectral Energy Gain in Sub-1-Bit LLMs via Latent Geometry Alignment
+  Banseok Lee, Youngmin Kim. ICML 2026.
+
+through the littlebit-mlx port (https://github.com/sonanakartbukucu24/littlebit-mlx).
+The layer math, the 1-bit packing format and the training method come from the
+original repository, which is licensed under CC BY-NC 4.0. This package is
+distributed under the same license (see LICENSE): non-commercial use only,
+with attribution.
+
+Changes from the original: reimplemented for MLX instead of PyTorch/CUDA;
+Metal kernels compute the binary matmuls directly from the packed bits;
+models are built and run with mlx-lm.
+
+This package is not affiliated with or endorsed by Samsung or Apple.
+mlx-lm (MIT) is a dependency and is not included in this package.

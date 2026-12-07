@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlx-lm-littlebit"
+version = "0.3.0"
+description = "LittleBit sub-1-bit quantization for mlx-lm: load, run and train LittleBit models on Apple silicon"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "CC-BY-NC-4.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "sonanakartbukucu24" }]
+keywords = ["mlx", "mlx-lm", "apple-silicon", "quantization", "littlebit", "llm", "metal"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "mlx>=0.32",
+    "mlx-lm>=0.32",
+    "numpy",
+]
+
+[project.optional-dependencies]
+# WikiText-2 for training without the `datasets` package.
+data = ["pandas", "pyarrow"]
+test = ["pytest"]
+
+[project.scripts]
+"mlx_lm.littlebit" = "mlx_lm_littlebit.train:main"
+
+[project.urls]
+Source = "https://github.com/sonanakartbukucu24/littlebit-mlx"
+"Original LittleBit" = "https://github.com/SamsungLabs/LittleBit"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlx_lm_littlebit"]
+# 2.4 is the oldest version with License-Expression; every index accepts it.
+core-metadata-version = "2.4"
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/_mlx_lm_littlebit_startup.py" = "_mlx_lm_littlebit_startup.py"
+"src/mlx_lm_littlebit.pth" = "mlx_lm_littlebit.pth"
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "NOTICE", "pyproject.toml"]
+core-metadata-version = "2.4"

@@ -1,0 +1,84 @@
+diff --git a/mlx_lm/LEARNED_QUANTS.md b/mlx_lm/LEARNED_QUANTS.md
+index 8bce3cf..41c1703 100644
+--- a/mlx_lm/LEARNED_QUANTS.md
++++ b/mlx_lm/LEARNED_QUANTS.md
+@@ -141,6 +141,14 @@ Some important options, along with their default values, are:
+ - `--bits 4`: Precision of the quantization.
+ 
+ 
++### LittleBit
++
++LittleBit compresses linear layers to less than one bit per weight with
++binary factors and trains them by distillation. Use `mlx_lm.littlebit` to make
++a LittleBit model, and `mlx_lm.generate` to run one. See
++[LITTLEBIT.md](LITTLEBIT.md) for the options. The LittleBit code is CC BY-NC
++4.0 (non-commercial).
++
+ ### Evaluate
+ 
+ Once the quantization training finishes, you can evaluate the quality of the
+diff --git a/mlx_lm/cli.py b/mlx_lm/cli.py
+index 25acda1..28ea0db 100644
+--- a/mlx_lm/cli.py
++++ b/mlx_lm/cli.py
+@@ -20,6 +20,7 @@ def main():
+         "dwq",
+         "dynamic_quant",
+         "gptq",
++        "littlebit",
+         "server",
+         "server_v2",
+         "upload",
+@@ -30,6 +31,7 @@ def main():
+         "dwq": "quant",
+         "dynamic_quant": "quant",
+         "gptq": "quant",
++        "littlebit": "quant",
+     }
+     if len(sys.argv) < 2:
+         raise ValueError(f"CLI requires a subcommand in {subcommands}")
+diff --git a/mlx_lm/utils.py b/mlx_lm/utils.py
+index 17c97a5..e89dfec 100644
+--- a/mlx_lm/utils.py
++++ b/mlx_lm/utils.py
+@@ -506,6 +506,12 @@ def load_model(
+     if hasattr(model, "sanitize"):
+         weights = model.sanitize(weights)
+ 
++    from .layers.littlebit import is_littlebit_checkpoint, littlebit_quantize
++
++    littlebit = is_littlebit_checkpoint(config, weights)
++    if littlebit:
++        model, weights = littlebit_quantize(model, weights, config)
++
+     def _quantize(quantization):
+         def class_predicate(p, m):
+             # Handle custom per layer quantizations
+@@ -611,6 +617,15 @@ def load_model(
+     model.eval()
+     model.load_weights(list(weights.items()), strict=strict)
+ 
++    if littlebit and (bits := config.get("littlebit_head_bits")):
++        # LittleBit keeps the embeddings and the output layer in 16 bits.
++        nn.quantize(
++            model,
++            group_size=64,
++            bits=bits,
++            class_predicate=lambda _, m: isinstance(m, (nn.Embedding, nn.Linear)),
++        )
++
+     if not lazy:
+         mx.eval(model.parameters())
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+index e4694f8..953967b 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -53,6 +53,7 @@ mlx_lm = "mlx_lm.cli:main"
+ "mlx_lm.dwq" = "mlx_lm.quant.dwq:main"
+ "mlx_lm.dynamic_quant" = "mlx_lm.quant.dynamic_quant:main"
+ "mlx_lm.gptq" = "mlx_lm.quant.gptq:main"
++"mlx_lm.littlebit" = "mlx_lm.quant.littlebit:main"
+ "mlx_lm.benchmark" = "mlx_lm.benchmark:main"
+ "mlx_lm.cache_prompt" = "mlx_lm.cache_prompt:main"
+ "mlx_lm.chat" = "mlx_lm.chat:main"

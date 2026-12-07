@@ -1,0 +1,26 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    # Apple Silicon runner. GitHub's macOS runners are virtual machines and may have
+    # no Metal GPU: the tests then skip the packed (Metal kernel) path and the speed
+    # checks, and still compare the folded path and training against PyTorch.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install ".[test]" pytest
+      - name: Metal available?
+        run: python -c "import mlx.core as mx; print('metal:', mx.metal.is_available())"
+      - name: Tests
+        run: python -m pytest -v tests/test_mlx.py tests/test_features.py

@@ -11,7 +11,7 @@ def old_unpack_path(self, x2):  # previous implementation, kept here for compari
     Vq = unpack_signs(self.V_packed, self.in_features, cdt)
     Uq = unpack_signs(self.U_packed, self.split_dim, cdt)
     h = ((x2.astype(cdt)[None] * self.v2.astype(cdt)) @ Vq.swapaxes(1, 2)) * self.v1u2.astype(cdt)
-    return ((h @ Uq.swapaxes(1, 2)) * self.u1.astype(cdt)).sum(axis=0)
+    return ((h @ Uq.swapaxes(1, 2)) * self.u1[:, None, :].astype(cdt)).sum(axis=0)
 
 path, seqlen = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 2048
 modes = sys.argv[3].split(",") if len(sys.argv) > 3 else ["tiled", "old", "folded"]
