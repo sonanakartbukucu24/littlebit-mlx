@@ -634,6 +634,50 @@ def test_save_load_roundtrip_preserves_logits(tmp_path: Path):
     assert mx.allclose(out, ref, atol=2e-2)
 
 
+def test_smooth_sign_value_and_gradient():
+    from mlx_littlebit.training import SMOOTH_SIGN_ALPHA, smooth_sign
+
+    x = mx.array([-2.0, -0.3, 0.0, 0.7, 3.0])
+    g = mx.array([1.0, -2.0, 0.5, 3.0, -1.0])
+    value = smooth_sign(x)
+    expected_value = mx.where(x < 0, -1.0, 1.0)
+    assert mx.array_equal(value, expected_value)
+
+    grad = mx.grad(lambda z: (smooth_sign(z) * g).sum())(x)
+    t = mx.tanh(SMOOTH_SIGN_ALPHA * x)
+    expected_grad = g * SMOOTH_SIGN_ALPHA * (1 - t * t)
+    assert mx.allclose(grad, expected_grad, atol=1e-6)
+
+
+def test_itq_rotation_is_orthogonal_and_deterministic():
+    from mlx_littlebit.training import itq_rotation
+
+    x = mx.random.normal((32, 8), key=mx.random.key(0))
+    r = itq_rotation(x, n_iter=3, seed=1)
+    eye = mx.eye(8)
+    assert mx.allclose(r.T @ r, eye, atol=1e-4)
+    again = itq_rotation(x, n_iter=3, seed=1)
+    assert mx.allclose(r, again, atol=0)
+
+
+def test_quantize_model_use_itq_roundtrip(tmp_path: Path):
+    model = _tiny_llama()
+    lb.quantize_model(
+        model,
+        split_dim=16,
+        dtype=mx.float32,
+        use_itq=True,
+        itq_n_iter=2,
+        quant_func="SmoothSign",
+    )
+    dst = tmp_path / "lb-itq"
+    lb.save_model(dst, model)
+    config = json.loads((dst / "littlebit_config.json").read_text())
+    assert config["use_itq"] is True
+    assert config["itq_n_iter"] == 2
+    assert config["train_quant_func"] == "SmoothSign"
+
+
 def test_unpack_loaded_checkpoint_for_qat(tmp_path: Path):
     model = _tiny_llama()
     lb.quantize_model(model, split_dim=16, dtype=mx.float32)

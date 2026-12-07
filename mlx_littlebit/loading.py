@@ -150,8 +150,21 @@ def _safetensors_keys(path: Path):
 # Weight handling
 # ---------------------------------------------------------------------------
 def _load_weights(model_path: Path) -> Dict[str, mx.array]:
-    # Match the detection path: any safetensors file counts as a shard.
-    weight_files = sorted(model_path.glob("*.safetensors"))
+    # Prefer the shard index when present: a checkpoint directory may also
+    # contain unrelated safetensors files (optimizer state, reference logits,
+    # adapters), and blindly loading those makes strict loading fail.
+    index_path = model_path / "model.safetensors.index.json"
+    weight_files = None
+    if index_path.exists():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            names = sorted(set(index["weight_map"].values()))
+            weight_files = [model_path / name for name in names]
+        except (KeyError, TypeError, ValueError):
+            weight_files = None
+    if weight_files is None:
+        # Match the detection path: any safetensors file counts as a shard.
+        weight_files = sorted(model_path.glob("*.safetensors"))
     if not weight_files:
         raise FileNotFoundError(
             f"No model*.safetensors files found in {model_path}"

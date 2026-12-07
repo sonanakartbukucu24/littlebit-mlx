@@ -136,6 +136,16 @@ def main(argv=None):
         help="Skip the residual factor pair (half the factors, lower quality)",
     )
     parser.add_argument(
+        "--use-itq", action="store_true",
+        help="LittleBit-2 joint ITQ initialization (better factors, slower init)",
+    )
+    parser.add_argument("--itq-n-iter", type=int, default=50)
+    parser.add_argument(
+        "--quant-func", default="SmoothSign",
+        choices=["SmoothSign", "STEBinary"],
+        help="Surrogate gradient for the binary forward",
+    )
+    parser.add_argument(
         "--dtype", default="bfloat16", choices=sorted(_DTYPES),
         help="Latent factor dtype during QAT",
     )
@@ -222,6 +232,9 @@ def main(argv=None):
         residual=not args.no_residual,
         dtype=_DTYPES[args.dtype],
         seed=args.seed,
+        use_itq=args.use_itq,
+        itq_n_iter=args.itq_n_iter,
+        quant_func=args.quant_func,
     )
     mx.eval(model.parameters())
     print(

@@ -225,6 +225,9 @@ def quantize_model(
     scale_iters: int = 4,
     seed: int = 0,
     quantize_on_forward: bool = True,
+    quant_func: str = "SmoothSign",
+    use_itq: bool = False,
+    itq_n_iter: int = 50,
     skip_lm_head: bool = True,
     include=None,
     exclude=None,
@@ -282,6 +285,11 @@ def quantize_model(
         split_dim = split_dim if split_dim is not None else config.get("split_dim")
         residual = residual or bool(config.get("residual", False))
         min_split_dim = config.get("min_split_dim", min_split_dim)
+        cfg_quant = config.get("train_quant_func", config.get("quant_func"))
+        if cfg_quant and str(cfg_quant).lower() in ("smoothsign", "stebinary"):
+            quant_func = cfg_quant
+        use_itq = bool(config.get("use_itq", use_itq))
+        itq_n_iter = config.get("itq_n_iter", itq_n_iter)
 
     from dataclasses import asdict, is_dataclass
 
@@ -295,6 +303,9 @@ def quantize_model(
         scale_iters=scale_iters,
         seed=seed,
         quantize_on_forward=quantize_on_forward,
+        quant_func=quant_func,
+        use_itq=use_itq,
+        itq_n_iter=itq_n_iter,
         skip_lm_head=skip_lm_head,
         include=include,
         exclude=exclude,
@@ -325,6 +336,9 @@ def quantize_model(
         "residual": residual,
         "converted_layers": len(infos),
         "layers": infos,
+        "train_quant_func": quant_func,
+        "use_itq": bool(use_itq),
+        "itq_n_iter": int(itq_n_iter),
     }
     args = getattr(model, "args", None)
     if is_dataclass(args):

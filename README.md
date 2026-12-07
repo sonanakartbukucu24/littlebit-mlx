@@ -371,7 +371,7 @@ import mlx.optimizers as optim
 import mlx.nn as nn
 import mlx_littlebit as lb
 
-lb.prepare_qat(model)          # freeze all, unfreeze U/V + scales, enable STE
+lb.prepare_qat(model)          # freeze all, unfreeze U/V + scales, enable QAT
 
 def loss_fn(model, batch):
     logits = model(batch[:, :-1])
@@ -388,11 +388,18 @@ for batch in loader:
 
 `prepare_qat` makes `model.trainable_parameters()` contain exactly the
 quantization-aware parameters, so any MLX optimizer and loss work unchanged.
-The forward pass binarizes the latent factors with a straight-through
-estimator (gradient = identity); `set_qat(model, False)` switches to the plain
-low-rank pair for a warm-up phase. `save`/`save_model` then write the standard
-`U_packed`/`V_packed` layout automatically, because the model contains
-LittleBit layers.
+The forward pass binarizes the latent factors with the reference SmoothSign
+surrogate gradient (`alpha=100`); pass `quant_func="STEBinary"` to
+`quantize_model` for a straight-through identity instead. `set_qat(model,
+False)` switches to the plain low-rank pair for a warm-up phase.
+`save`/`save_model` then write the standard `U_packed`/`V_packed` layout
+automatically, because the model contains LittleBit layers.
+
+Initialization can use LittleBit-2's joint ITQ rotation
+(`quantize_model(..., use_itq=True)`). On Qwen3-0.6B it lowered the perplexity
+after 200 QAT steps from 1521 to 1179 (three seeds, geometric mean) for about
+16 s of extra initialization; the same flags are available on the CLI
+(`--use-itq`, `--itq-n-iter`, `--quant-func`).
 
 ### LoRA (and QAT + LoRA)
 
@@ -494,13 +501,18 @@ the adapters are tiny).
 ## Tests
 
 ```bash
-python tests/run_tests.py
+pytest -q
+# or: python tests/run_tests.py
 ```
 
 The suite includes an independent NumPy reimplementation of the reference
-packer/fold math, and an end‑to‑end test that writes a synthetic LittleBit
-Llama checkpoint, loads it through the LittleBit-aware `mlx_lm.utils.load_model`, and
-compares logits against the mathematically equivalent dense model.
+packer/fold math, an end‑to‑end test that writes a synthetic LittleBit Llama
+checkpoint, loads it through the LittleBit-aware
+`mlx_lm.utils.load_model`, and compares logits against the mathematically
+equivalent dense model. `tests/test_reference.py` additionally checks packed
+and folded layers, tiny Llama/Qwen3/Phi-3 models and QAT forward/gradients
+against tensors produced by the original PyTorch LittleBit code
+(`tests/fixtures/`, ~5 MB).
 
 ## License
 

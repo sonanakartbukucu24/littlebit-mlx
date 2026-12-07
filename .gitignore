@@ -4,6 +4,11 @@ models/
 *.gguf
 *.bin
 
+# Small PyTorch/transformers reference tensors bundled with the tests.
+!tests/fixtures/
+!tests/fixtures/models/
+!tests/fixtures/**/*.safetensors
+
 # Python
 __pycache__/
 *.py[cod]
