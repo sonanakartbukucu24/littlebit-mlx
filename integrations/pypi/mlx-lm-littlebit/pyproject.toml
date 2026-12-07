@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mlx-lm-littlebit"
-version = "0.3.0"
+version = "0.3.1"
 description = "LittleBit sub-1-bit quantization for mlx-lm: load, run and train LittleBit models on Apple silicon"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,6 +33,7 @@ test = ["pytest"]
 
 [project.scripts]
 "mlx_lm.littlebit" = "mlx_lm_littlebit.train:main"
+"mlx_lm.littlebit_dequantize" = "mlx_lm_littlebit.convert:main"
 
 [project.urls]
 Source = "https://github.com/sonanakartbukucu24/littlebit-mlx"
