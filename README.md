@@ -133,9 +133,9 @@ Apple M4, 16 GB, bf16, mlx 0.32.4, mlx-lm 0.32.2.
 |---|---|---|---|
 | this version | **32.5 tok/s** | **45.6 tok/s** | 2.99 / 1.20 GB |
 | previous version | 30.2 tok/s | 40.2 tok/s | |
-| [Om1f/mlx-littlebit](https://github.com/Om1f/mlx-littlebit) v0.4.0, same script | 31.9 tok/s | 45.2 tok/s | |
+| Om1f/mlx-littlebit v0.4.0, same script | 31.9 tok/s | 45.2 tok/s | |
 
-The second decode stage multiplies by `U`, whose inner dimension is the LittleBit rank (208–824 here), so each row reads only 7–26 packed words. The previous version gave each branch its own SIMD group and applied `u1` and the branch sum as separate GPU ops, which left each group almost no work. Now one SIMD group handles every branch of its row (`binary_matmul_sum`, idea from Om1f's [mlx-littlebit](https://github.com/Om1f/mlx-littlebit)), with fully unrolled loops; without unrolling the accumulators spill out of registers and most of the gain is lost.
+The second decode stage multiplies by `U`, whose inner dimension is the LittleBit rank (208–824 here), so each row reads only 7–26 packed words. The previous version gave each branch its own SIMD group and applied `u1` and the branch sum as separate GPU ops, which left each group almost no work. Now one SIMD group handles every branch of its row (`binary_matmul_sum`, idea from Om1f's mlx-littlebit), with fully unrolled loops; without unrolling the accumulators spill out of registers and most of the gain is lost.
 
 **Prefill, 2048 tokens, real checkpoints** (`tests/bench_prefill.py`):
 
@@ -326,9 +326,9 @@ Apple M4, 16 GB, bf16, mlx 0.32.4, mlx-lm 0.32.2.
 |---|---|---|---|
 | bu sürüm | **32.5 tok/s** | **45.6 tok/s** | 2.99 / 1.20 GB |
 | önceki sürüm | 30.2 tok/s | 40.2 tok/s | |
-| [Om1f/mlx-littlebit](https://github.com/Om1f/mlx-littlebit) v0.4.0, aynı betik | 31.9 tok/s | 45.2 tok/s | |
+| Om1f/mlx-littlebit v0.4.0, aynı betik | 31.9 tok/s | 45.2 tok/s | |
 
-Decode'un ikinci aşaması `U` ile çarpar. `U`'nun iç boyutu LittleBit rank'i olduğu için (burada 208–824) her satır yalnızca 7–26 paketli kelime okur. Önceki sürüm her dala ayrı bir SIMD grubu veriyor, `u1` çarpımını ve dal toplamını ayrı GPU işlemleriyle yapıyordu; bu yüzden gruplara neredeyse hiç iş kalmıyordu. Şimdi bir SIMD grubu satırının bütün dallarını hesaplıyor (`binary_matmul_sum`; fikir Om1f'in [mlx-littlebit](https://github.com/Om1f/mlx-littlebit) projesinden) ve döngüler tamamen açılıyor. Döngüler açılmadığında akümülatörler register'lardan belleğe taşıyor ve kazancın çoğu kayboluyor.
+Decode'un ikinci aşaması `U` ile çarpar. `U`'nun iç boyutu LittleBit rank'i olduğu için (burada 208–824) her satır yalnızca 7–26 paketli kelime okur. Önceki sürüm her dala ayrı bir SIMD grubu veriyor, `u1` çarpımını ve dal toplamını ayrı GPU işlemleriyle yapıyordu; bu yüzden gruplara neredeyse hiç iş kalmıyordu. Şimdi bir SIMD grubu satırının bütün dallarını hesaplıyor (`binary_matmul_sum`; fikir Om1f'in mlx-littlebit projesinden) ve döngüler tamamen açılıyor. Döngüler açılmadığında akümülatörler register'lardan belleğe taşıyor ve kazancın çoğu kayboluyor.
 
 **Prefill, 2048 token, gerçek checkpoint'ler** (`tests/bench_prefill.py`):
 
