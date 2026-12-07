@@ -105,7 +105,7 @@ Unlike that code, the bit budget counts the residual pair and the scales, as the
 |---|---|
 | `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` and `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, metadata 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | passes for both files |
-| wheel in a clean virtual environment | the 23 tests pass; Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
+| wheel in a clean virtual environment | 22 tests pass; the 23rd needs the test fixtures of this repository and is skipped outside it (it passes inside it); Python start does not import mlx; both hooks are active after `import mlx_lm.utils` |
 | PyTorch checkpoints (Llama, Phi-3 fixtures) loaded and saved again | same tensor names, shapes, packed signs and scales |
 | stock `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 steps, 4 layers | validation loss 17.2 → 4.7 |
 | stock `mlx_lm.fuse` on that adapter | 1-bit model with 28 adapters, loads and generates; `--dequantize` gives dense layers |
@@ -224,7 +224,7 @@ O koddan farklı olarak bit bütçesi, PyTorch kodundaki gibi residual çifti ve
 |---|---|
 | `python -m build` | `mlx_lm_littlebit-0.3.0.tar.gz` ve `mlx_lm_littlebit-0.3.0-py3-none-any.whl`, meta veri 2.4, `License-Expression: CC-BY-NC-4.0` |
 | `twine check --strict` | iki dosya için de geçiyor |
-| wheel, temiz bir sanal ortamda | 23 test geçiyor; Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
+| wheel, temiz bir sanal ortamda | 22 test geçiyor; 23. test bu deponun test verilerine ihtiyaç duyar, depo dışında atlanır (depo içinde geçer); Python açılışında mlx yüklenmiyor; `import mlx_lm.utils` sonrası iki kanca da etkin |
 | PyTorch checkpoint'leri (Llama, Phi-3 fixture'ları) yüklenip yeniden kaydedildiğinde | aynı tensör adları, şekiller, paketli işaretler ve ölçekler |
 | standart `mlx_lm.lora`, Qwen3-0.6B LittleBit (`--init-only`), 30 adım, 4 katman | doğrulama kaybı 17,2 → 4,7 |
 | o adaptörle standart `mlx_lm.fuse` | 28 adaptörlü 1-bit model; yükleniyor ve metin üretiyor; `--dequantize` yoğun katmanlar veriyor |
