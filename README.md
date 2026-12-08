@@ -167,6 +167,21 @@ The second decode stage multiplies by `U`, whose inner dimension is the LittleBi
 | Qwen3-8B (WikiText-2, 40 windows) | 22.90 → 23.36 (+2.0 %) | 29.5 → 37.7 tok/s | 2.98 → 1.19 GB |
 | Qwen3-0.6B (WikiText-2) | 36.13 → 36.74 (+1.7 %) | 106 → 104 tok/s | 0.35 → 0.12 GB |
 
+**Against ordinary MLX quantization at similar memory** (`tests/bench_compare.py`, 2026-12-08, mlx 0.32.4, mlx-lm 0.32.2; whole WikiText-2 test set, 146 × 2048 tokens; decode is 128 tokens, median of 3 runs, measured with mlx-lm's own counter, so it is a little lower than the shape-only measurement above; the other models are the `mlx-community` quantizations):
+
+| model | weights | WikiText-2 perplexity ↓ | decode | peak memory |
+|---|---|---|---|---|
+| Qwen3-0.6B 4-bit | 0.34 GB | 24.26 | 239 tok/s | 2.9 GB |
+| Qwen3-1.7B 4-bit | 0.97 GB | 19.59 | 91 tok/s | 3.5 GB |
+| **LittleBit Qwen3-8B 0.55 bpw, 4-bit head** | **1.19 GB** | 24.95 | 37 tok/s | 3.6 GB |
+| Qwen3-4B 3-bit | 1.76 GB | 20.86 | 43 tok/s | 4.1 GB |
+| Qwen3-4B 4-bit | 2.26 GB | 14.45 | 42 tok/s | 4.6 GB |
+| **LittleBit Qwen3-8B 0.55 bpw, 16-bit head** | **2.97 GB** | 24.49 | 29 tok/s | 5.3 GB |
+| Qwen3-8B 3-bit | 3.58 GB | 13.39 | 24 tok/s | 5.9 GB |
+| Qwen3-8B 4-bit | 4.61 GB | 10.11 | 23 tok/s | 6.9 GB |
+
+For the same 8B model, the LittleBit version (4-bit head) is 3.9× smaller and 1.6× faster than 4-bit. At the same memory, smaller 4-bit models have better perplexity with this checkpoint: that is a property of the method and the checkpoint, not of the port, which matches the original code (see Validation). Perplexity is one metric and this is one checkpoint.
+
 ### Validation
 
 **Against the original PyTorch evaluation, real checkpoints:**
@@ -375,6 +390,25 @@ Decode'un ikinci aşaması `U` ile çarpar. `U`'nun iç boyutu LittleBit rank'i 
 |---|---|---|---|
 | Qwen3-8B (WikiText-2, 40 pencere) | 22.90 → 23.36 (+%2.0) | 29.5 → 37.7 tok/s | 2.98 → 1.19 GB |
 | Qwen3-0.6B (WikiText-2) | 36.13 → 36.74 (+%1.7) | 106 → 104 tok/s | 0.35 → 0.12 GB |
+
+**Benzer bellekteki normal MLX kuantizasyonuna karşı** (`tests/bench_compare.py`, 2026-12-08, mlx 0.32.4, mlx-lm 0.32.2). Koşullar:
+
+- WikiText-2 test setinin tamamı, 146 × 2048 token.
+- Decode 128 token, 3 çalıştırmanın ortancası. mlx-lm'in kendi sayacıyla ölçüldüğü için yukarıdaki yalnızca boyutlara dayalı ölçümden biraz düşük.
+- Diğer modeller `mlx-community` kuantizasyonları.
+
+| model | ağırlık | WikiText-2 perplexity ↓ | decode | en yüksek bellek |
+|---|---|---|---|---|
+| Qwen3-0.6B 4-bit | 0.34 GB | 24.26 | 239 tok/s | 2.9 GB |
+| Qwen3-1.7B 4-bit | 0.97 GB | 19.59 | 91 tok/s | 3.5 GB |
+| **LittleBit Qwen3-8B 0.55 bit, 4-bit head** | **1.19 GB** | 24.95 | 37 tok/s | 3.6 GB |
+| Qwen3-4B 3-bit | 1.76 GB | 20.86 | 43 tok/s | 4.1 GB |
+| Qwen3-4B 4-bit | 2.26 GB | 14.45 | 42 tok/s | 4.6 GB |
+| **LittleBit Qwen3-8B 0.55 bit, 16-bit head** | **2.97 GB** | 24.49 | 29 tok/s | 5.3 GB |
+| Qwen3-8B 3-bit | 3.58 GB | 13.39 | 24 tok/s | 5.9 GB |
+| Qwen3-8B 4-bit | 4.61 GB | 10.11 | 23 tok/s | 6.9 GB |
+
+Aynı 8B modelde LittleBit sürümü (4-bit head), 4-bit sürümden 3.9 kat küçük ve 1.6 kat hızlı. Aynı bellekte ise bu checkpoint'le küçük 4-bit modellerin perplexity'si daha iyi. Bu, yöntemin ve checkpoint'in özelliği; port orijinal kodla aynı sonucu veriyor (bkz. Doğrulama). Perplexity tek bir ölçüt ve bu tek bir checkpoint.
 
 ### Doğrulama
 
