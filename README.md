@@ -8,6 +8,23 @@
 
 An **MLX** port of [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) (NeurIPS 2025 / ICML 2026) for Apple Silicon. It loads checkpoints trained by the original PyTorch/CUDA code directly, without conversion, runs them on the GPU through Metal kernels that read the 1-bit packed weights, and can also train LittleBit models on a Mac.
 
+- **Small:** Qwen3-8B at 0.55 bits per weight takes 3.0 GB of weights, or 1.2 GB with 4-bit embeddings.
+- **Fast:** about 33 tokens/s decode on an M4 (45 with 4-bit embeddings); the weights are never unpacked to a dense copy.
+- **Same results as the original:** WikiText-2 perplexity 24.489 vs 24.475, ARC-Easy identical to six digits.
+
+### Quick start
+
+The easiest way is the [`mlx-lm-littlebit`](integrations/pypi/mlx-lm-littlebit/README.md) package from PyPI. It plugs into the official, unmodified mlx-lm, so its usual commands work with LittleBit models:
+
+```bash
+pip install mlx-lm-littlebit
+mlx_lm.generate --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello"
+```
+
+It also trains LittleBit models (`mlx_lm.littlebit`), fine-tunes them with LoRA (`mlx_lm.lora`) and exports them to a dense MLX checkpoint. See [`integrations/`](integrations/README.md).
+
+The rest of this README covers the standalone `littlebit_mlx` library in this folder: the port itself, its validation against the PyTorch code and its benchmarks.
+
 ### What was ported
 
 The original repository has no custom `.cu` kernels. The CUDA-dependent parts are PyTorch's cuBLAS matmuls, the `cuda:{LOCAL_RANK}` device placement and the loading pipeline. Their MLX counterparts:
@@ -164,7 +181,7 @@ The second decode stage multiplies by `U`, whose inner dimension is the LittleBi
 
 **Test suite** (`python -m pytest tests/`, MLX only). `tests/fixtures/` (4.9 MB) holds references computed with the original PyTorch code and Hugging Face transformers; regenerate them with `sh tests/make_fixtures.sh /path/to/LittleBit /path/to/torch-python`.
 
-Last run: 2026-12-04, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 passed in 1.7 s**.
+Last run: 2026-12-08, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 passed in 2.2 s**.
 
 | test | checks | result |
 |---|---|---|
@@ -196,6 +213,23 @@ The speed tests are ratios to MLX's own matmul on the same machine, so they hold
 ## Türkçe
 
 [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit) (NeurIPS 2025 / ICML 2026) için Apple Silicon'da çalışan bir **MLX** portu. Orijinal PyTorch/CUDA koduyla eğitilmiş checkpoint'leri dönüştürmeden doğrudan yükler. Bunları 1-bit paketli ağırlıkları doğrudan okuyan Metal çekirdekleriyle GPU'da çalıştırır, ayrıca Mac'te LittleBit modeli eğitebilir.
+
+- **Küçük:** 0.55 bit/ağırlıkta Qwen3-8B'nin ağırlıkları 3.0 GB, 4-bit embedding'lerle 1.2 GB.
+- **Hızlı:** M4'te decode yaklaşık 33 token/s (4-bit embedding'lerle 45); ağırlıklar hiçbir zaman yoğun bir kopyaya açılmaz.
+- **Orijinalle aynı sonuç:** WikiText-2 perplexity 24.489'a karşı 24.475, ARC-Easy altı haneye kadar aynı.
+
+### Hızlı başlangıç
+
+En kolay yol, PyPI'daki [`mlx-lm-littlebit`](integrations/pypi/mlx-lm-littlebit/README.md) paketi. Resmi ve değiştirilmemiş mlx-lm'e eklenir, böylece mlx-lm'in bilinen komutları LittleBit modelleriyle çalışır:
+
+```bash
+pip install mlx-lm-littlebit
+mlx_lm.generate --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merhaba"
+```
+
+Paket ayrıca LittleBit modeli eğitir (`mlx_lm.littlebit`), LoRA ile ince ayar yapar (`mlx_lm.lora`) ve modeli yoğun bir MLX checkpoint'ine dışa aktarır. Ayrıntılar [`integrations/`](integrations/README.md) klasöründe.
+
+README'nin geri kalanı bu klasördeki bağımsız `littlebit_mlx` kütüphanesini anlatıyor: portun kendisi, PyTorch koduna karşı doğrulaması ve ölçümleri.
 
 ### Ne taşındı
 
@@ -356,7 +390,7 @@ Decode'un ikinci aşaması `U` ile çarpar. `U`'nun iç boyutu LittleBit rank'i 
 
 **Test paketi** (`python -m pytest tests/`, yalnızca MLX gerekir). `tests/fixtures/` (4.9 MB), orijinal PyTorch kodu ve Hugging Face transformers ile hesaplanmış referansları içerir. Yeniden üretmek için: `sh tests/make_fixtures.sh /path/to/LittleBit /path/to/torch-python`.
 
-Son çalıştırma: 2026-12-04, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 test geçti, 1.7 s**.
+Son çalıştırma: 2026-12-08, Apple M4, mlx 0.32.4, mlx-lm 0.32.2, Python 3.13.9 — **11 test geçti, 2.2 s**.
 
 | test | neyi kontrol eder | sonuç |
 |---|---|---|

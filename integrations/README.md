@@ -78,7 +78,7 @@ Apple M4, 16 GB, mlx 0.32.4, mlx-lm at `3c5fda5`:
 The same code is also packaged as a plugin for the unmodified mlx-lm, so it can be installed with pip instead of patching an mlx-lm clone:
 
 ```bash
-pip install mlx-lm-littlebit     # after it is uploaded to PyPI
+pip install mlx-lm-littlebit
 mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Hello"
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
@@ -208,7 +208,7 @@ Apple M4, 16 GB, mlx 0.32.4, mlx-lm `3c5fda5`:
 Aynı kod, değiştirilmemiş mlx-lm için bir eklenti olarak da paketlendi. Böylece bir mlx-lm klonuna patch uygulamak yerine pip ile kurulabilir:
 
 ```bash
-pip install mlx-lm-littlebit     # PyPI'a yüklendikten sonra
+pip install mlx-lm-littlebit
 mlx_lm.generate  --model LittleBitLLM/littlebit-qwen3-8b-0.55bpw --prompt "Merhaba"
 mlx_lm.littlebit --model Qwen/Qwen3-0.6B --eff-bit 0.55 --residual --use-itq
 ```
