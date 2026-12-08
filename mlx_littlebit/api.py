@@ -120,14 +120,30 @@ def load_model(
 
 
 def load(path_or_hf_repo, *args, **kwargs):
-    """``mlx_lm.load`` with transparent LittleBit detection."""
+    """``mlx_lm.load`` with transparent LittleBit detection.
+
+    LittleBit checkpoints accept the loader's extra options
+    (``fold``, ``head_bits``, ``head_group_size``, ``lazy``, ``strict``)
+    directly, e.g. ``mlx_littlebit.load(path, head_bits=8)``.  mlx-lm's own
+    ``load`` does not forward arbitrary keyword arguments, so the LittleBit
+    path loads the model and tokenizer itself.
+    """
+    import mlx_lm
+
+    littlebit_options = {"fold", "head_bits", "head_group_size"}
+    if not args and littlebit_options.intersection(kwargs):
+        model_path = _resolve_model_path(path_or_hf_repo)
+        if is_littlebit_checkpoint(model_path):
+            model, config = load_model(model_path, **kwargs)
+            tokenizer = mlx_lm.utils.load_tokenizer(model_path)
+            return model, tokenizer
+
     try:
         from .patch import patch_mlx_lm
     except ImportError:  # embedded in mlx-lm: load_model is already native
         patch_mlx_lm = None
     if patch_mlx_lm is not None:
         patch_mlx_lm()
-    import mlx_lm
 
     return mlx_lm.load(path_or_hf_repo, *args, **kwargs)
 
